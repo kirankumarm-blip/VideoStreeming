@@ -2,23 +2,37 @@ const express = require('express');
 const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const multer = require('multer');
 const http = require('http');
 const { WebSocketServer, WebSocket } = require('ws');
+const { executeCatalogSearch } = require('./searchHelper');
+const {
+  SESSION_TTL_MS,
+  resolveVerifiedTokenExpiryMs,
+  getJwtSecrets,
+  resolveSafePath,
+  parseByteRange,
+  isTrustedOrigin,
+  createCorsOptions,
+  securityHeadersMiddleware,
+  sanitizeUserRecord,
+  extractTokenFromRequest,
+  verifyTokenPayload,
+  createRateLimiter
+} = require('./securityUtils');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
-const JWT_SECRET = 'super-secret-video-streaming-platform-jwt-token-key-2026';
-const JWT_REFRESH_SECRET = 'super-secret-refresh-token-key-2026';
+const { jwtSecret: JWT_SECRET, jwtRefreshSecret: JWT_REFRESH_SECRET } = getJwtSecrets();
 
-app.use(cors({
-  origin: (origin, callback) => {
-    callback(null, true);
-  },
-  credentials: true
-}));
+app.disable('x-powered-by');
+app.use(securityHeadersMiddleware);
+app.use(cors(createCorsOptions()));
+
+const authRateLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 60, keyPrefix: 'auth' });
 
 // Cookie parser middleware for session cookies
 app.use((req, res, next) => {
@@ -46,9 +60,9 @@ function setAuthCookies(res, accessToken, refreshToken) {
     sameSite: isProd ? 'none' : 'lax',
     path: '/'
   };
-  res.cookie('admin_accessToken', accessToken, { ...cookieOptions, maxAge: 60 * 60 * 1000 }); // 1 hour
+  res.cookie('admin_accessToken', accessToken, { ...cookieOptions, maxAge: SESSION_TTL_MS }); // 1 hour
   res.cookie('admin_refreshToken', refreshToken, { ...cookieOptions, maxAge: 7 * 24 * 60 * 60 * 1000 }); // 7 days
-  res.cookie('accessToken', accessToken, { ...cookieOptions, maxAge: 60 * 60 * 1000 });
+  res.cookie('accessToken', accessToken, { ...cookieOptions, maxAge: SESSION_TTL_MS });
   res.cookie('refreshToken', refreshToken, { ...cookieOptions, maxAge: 7 * 24 * 60 * 60 * 1000 });
 }
 
@@ -66,8 +80,8 @@ function clearAuthCookies(res) {
   res.clearCookie('refreshToken', cookieOptions);
 }
 
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 app.use((req, res, next) => {
   console.log(`[API] ${req.method} ${req.url}`);
@@ -85,17 +99,30 @@ const uploadsDir = path.join(publicDir, 'uploads');
 if (!fs.existsSync(publicDir)) fs.mkdirSync(publicDir);
 if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir);
 
-// Configure multer for video and thumbnail uploads
+const BLOCKED_UPLOAD_EXTS = new Set(['.exe', '.bat', '.cmd', '.sh', '.ps1', '.msi', '.dll', '.com', '.scr']);
+
+// Configure multer for video and thumbnail uploads with size limits & extension checks
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
     cb(null, uploadsDir);
   },
   filename: (req, file, cb) => {
     const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-    cb(null, file.fieldname + '-' + uniqueSuffix + path.extname(file.originalname));
+    const safeExt = path.extname(path.basename(file.originalname || '')).toLowerCase();
+    cb(null, `${file.fieldname}-${uniqueSuffix}${safeExt}`);
   }
 });
-const upload = multer({ storage });
+const upload = multer({
+  storage,
+  limits: { fileSize: 100 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const ext = path.extname(path.basename(file.originalname || '')).toLowerCase();
+    if (BLOCKED_UPLOAD_EXTS.has(ext)) {
+      return cb(new Error('Unsupported or executable file type'));
+    }
+    return cb(null, true);
+  }
+});
 
 // Normalize multiple slashes in request URLs
 app.use((req, res, next) => {
@@ -107,11 +134,20 @@ app.use((req, res, next) => {
 
 // Dedicated streaming & static handler for /uploads/*
 app.get('/uploads/:filename(*)', (req, res, next) => {
-  const cleanFilename = req.params.filename.replace(/^\/+/, '');
-  const filePath = path.join(uploadsDir, cleanFilename);
+  const cleanFilename = String(req.params.filename || '').replace(/^\/+/, '');
+  const filePath = resolveSafePath(uploadsDir, cleanFilename);
+  if (!filePath) {
+    return res.status(400).json({ error: 'Invalid file path' });
+  }
   const ext = path.extname(cleanFilename).toLowerCase();
 
-  res.header('Access-Control-Allow-Origin', '*');
+  const reqOrigin = req.headers.origin;
+  if (reqOrigin && isTrustedOrigin(reqOrigin)) {
+    res.header('Access-Control-Allow-Origin', reqOrigin);
+    res.header('Access-Control-Allow-Credentials', 'true');
+  } else if (!reqOrigin) {
+    res.header('Access-Control-Allow-Origin', '*');
+  }
   res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Range');
 
   if (fs.existsSync(filePath) && !fs.statSync(filePath).isDirectory()) {
@@ -134,18 +170,27 @@ app.get('/uploads/:filename(*)', (req, res, next) => {
     const contentType = mimeTypes[ext] || 'application/octet-stream';
 
     if (range && (ext === '.mp4' || ext === '.webm' || ext === '.ogg')) {
-      const parts = range.replace(/bytes=/, "").split("-");
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-      const chunksize = (end - start) + 1;
+      const parsedRange = parseByteRange(range, fileSize);
+      if (parsedRange.error) {
+        res.setHeader('Content-Range', `bytes */${fileSize}`);
+        return res.status(416).end();
+      }
+      const { start, end, chunkSize } = parsedRange;
       const file = fs.createReadStream(filePath, { start, end });
       const head = {
         'Content-Range': `bytes ${start}-${end}/${fileSize}`,
         'Accept-Ranges': 'bytes',
-        'Content-Length': chunksize,
+        'Content-Length': chunkSize,
         'Content-Type': contentType,
       };
       res.writeHead(206, head);
+      file.on('error', () => {
+        try { file.destroy(); } catch (destroyErr) { console.warn('[API] Stream destroy error:', destroyErr.message); }
+        if (!res.headersSent) res.status(500).end();
+      });
+      res.on('close', () => {
+        try { file.destroy(); } catch (destroyErr) { console.warn('[API] Stream close error:', destroyErr.message); }
+      });
       return file.pipe(res);
     } else {
       const head = {
@@ -154,7 +199,15 @@ app.get('/uploads/:filename(*)', (req, res, next) => {
         'Accept-Ranges': 'bytes'
       };
       res.writeHead(200, head);
-      return fs.createReadStream(filePath).pipe(res);
+      const file = fs.createReadStream(filePath);
+      file.on('error', () => {
+        try { file.destroy(); } catch (destroyErr) { console.warn('[API] Stream destroy error:', destroyErr.message); }
+        if (!res.headersSent) res.status(500).end();
+      });
+      res.on('close', () => {
+        try { file.destroy(); } catch (destroyErr) { console.warn('[API] Stream close error:', destroyErr.message); }
+      });
+      return file.pipe(res);
     }
   }
 
@@ -196,10 +249,17 @@ function readDB() {
 }
 
 function writeDB(data) {
+  const tempPath = `${DB_PATH}.${process.pid}.${Date.now()}.tmp`;
   try {
-    fs.writeFileSync(DB_PATH, JSON.stringify(data, null, 2), 'utf8');
+    fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
+    fs.renameSync(tempPath, DB_PATH);
   } catch (err) {
     console.error("Error writing database", err);
+    try {
+      if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+    } catch (cleanupErr) {
+      console.warn("Failed to remove temporary DB file:", cleanupErr.message);
+    }
   }
 }
 
@@ -291,7 +351,7 @@ function rc4(key, str) {
 function decryptPayload(ciphertextBase64) {
   if (!ciphertextBase64 || typeof ciphertextBase64 !== 'string') return ciphertextBase64;
   try {
-    const key = "LurnAxSecretEncryptionKey2026";
+    const key = process.env.PAYLOAD_ENCRYPTION_KEY || "LurnAxSecretEncryptionKey2026";
     const decodedBytes = Buffer.from(ciphertextBase64, 'base64').toString('binary');
     const decryptedBytes = rc4(key, decodedBytes);
     const result = decodeURIComponent(escape(decryptedBytes));
@@ -301,7 +361,7 @@ function decryptPayload(ciphertextBase64) {
   }
 }
 
-app.post(['/api/auth/login', '/vdlogin'], (req, res) => {
+app.post(['/api/auth/login', '/vdlogin'], authRateLimiter, (req, res) => {
   let { email, password, portal_type } = req.body;
   if (!email || !password) {
     return res.status(400).json({ message: "Email and password are required" });
@@ -313,7 +373,9 @@ app.post(['/api/auth/login', '/vdlogin'], (req, res) => {
     if (decEmail && decEmail.includes('@')) email = decEmail;
     const decPass = decryptPayload(password);
     if (decPass) password = decPass;
-  } catch (e) {}
+  } catch (e) {
+    console.warn('[Auth Login] Payload decryption skipped:', e.message);
+  }
 
   const db = readDB();
   const user = db.users.find(u => u.email.toLowerCase() === email.toLowerCase());
@@ -364,8 +426,8 @@ app.post(['/api/auth/login', '/vdlogin'], (req, res) => {
 
   res.json({
     success: true,
-    expiresAt: Date.now() + (60 * 60 * 1000),
-    expiresIn: 3600,
+    expiresAt: Date.now() + SESSION_TTL_MS,
+    expiresIn: SESSION_TTL_MS / 1000,
     accessToken,
     refreshToken,
     portal_type: portal_type || null,
@@ -380,7 +442,7 @@ app.post(['/api/auth/login', '/vdlogin'], (req, res) => {
   });
 });
 
-app.post(['/api/auth/otp', '/vdotp', '/otp'], (req, res) => {
+app.post(['/api/auth/otp', '/vdotp', '/otp'], authRateLimiter, (req, res) => {
   const { email, formStep, otp, portal_type } = req.body;
   const db = readDB();
   const user = email ? db.users.find(u => u.email.toLowerCase() === email.toLowerCase()) : null;
@@ -412,8 +474,8 @@ app.post(['/api/auth/otp', '/vdotp', '/otp'], (req, res) => {
 
     return res.json({
       success: true,
-      expiresAt: Date.now() + (60 * 60 * 1000),
-      expiresIn: 3600,
+      expiresAt: Date.now() + SESSION_TTL_MS,
+      expiresIn: SESSION_TTL_MS / 1000,
       accessToken,
       refreshToken,
       jwt: accessToken,
@@ -473,7 +535,11 @@ app.all(['/api/auth/verify-session', '/auth/verify-session', '/vdauth/verify-ses
           clearAuthCookies(res);
           return res.status(401).json({ valid: false, message: "User disabled or not found" });
         }
-        const expiresAt = decoded2.exp ? decoded2.exp * 1000 : (Date.now() + 3600000);
+        const expiresAt = resolveVerifiedTokenExpiryMs(decoded2);
+        if (expiresAt === null) {
+          clearAuthCookies(res);
+          return res.status(401).json({ valid: false, message: "Session expired or invalid" });
+        }
         return res.json({
           valid: true,
           expiresAt,
@@ -496,7 +562,11 @@ app.all(['/api/auth/verify-session', '/auth/verify-session', '/vdauth/verify-ses
       clearAuthCookies(res);
       return res.status(401).json({ valid: false, message: "User disabled or not found" });
     }
-    const expiresAt = decoded.exp ? decoded.exp * 1000 : (Date.now() + 3600000);
+    const expiresAt = resolveVerifiedTokenExpiryMs(decoded);
+    if (expiresAt === null) {
+      clearAuthCookies(res);
+      return res.status(401).json({ valid: false, message: "Session expired or invalid" });
+    }
     return res.json({
       valid: true,
       expiresAt,
@@ -518,7 +588,7 @@ app.all(['/api/auth/logout', '/auth/logout', '/vdlogout', '/logout'], (req, res)
   res.json({ success: true, message: "Logged out successfully" });
 });
 
-app.post(['/api/auth/signup', '/vdsignup'], (req, res) => {
+app.post(['/api/auth/signup', '/vdsignup'], authRateLimiter, (req, res) => {
   if (req.body.formstep === 'getGender') {
     return res.json([
       { id: 1, name: "Male" },
@@ -558,20 +628,9 @@ app.post(['/api/auth/signup', '/vdsignup'], (req, res) => {
   }
 
   // Server-side Password Policy Validation
-  if (password.length < 6) {
-    return res.status(400).json({ message: "Password must be at least 6 characters long" });
-  }
-  if (!/[A-Z]/.test(password)) {
-    return res.status(400).json({ message: "Password must contain at least one uppercase letter (A-Z)" });
-  }
-  if (!/[a-z]/.test(password)) {
-    return res.status(400).json({ message: "Password must contain at least one lowercase letter (a-z)" });
-  }
-  if (!/[0-9]/.test(password)) {
-    return res.status(400).json({ message: "Password must contain at least one number (0-9)" });
-  }
-  if (!/[^A-Za-z0-9]/.test(password)) {
-    return res.status(400).json({ message: "Password must contain at least one special character (!@#$%^&*...)" });
+  const passwordError = validatePasswordPolicy(password);
+  if (passwordError) {
+    return res.status(400).json({ message: passwordError });
   }
 
   const db = readDB();
@@ -581,6 +640,7 @@ app.post(['/api/auth/signup', '/vdsignup'], (req, res) => {
   }
 
   const hashedPassword = bcrypt.hashSync(password, 10);
+  const { accepted_terms, accepted_privacy, terms_accepted_at, privacy_accepted_at, accepted_at } = req.body;
   const newUser = {
     id: 'u-' + Date.now(),
     name,
@@ -594,6 +654,11 @@ app.post(['/api/auth/signup', '/vdsignup'], (req, res) => {
     status: 'active',
     avatar: '',
     createdBy: 'self',
+    accepted_terms: Boolean(accepted_terms),
+    accepted_privacy: Boolean(accepted_privacy),
+    terms_accepted_at: terms_accepted_at || null,
+    privacy_accepted_at: privacy_accepted_at || null,
+    accepted_at: accepted_at || null,
     devices: []
   };
 
@@ -624,9 +689,16 @@ app.post('/api/auth/refresh', (req, res) => {
 });
 
 app.all(['/api/auth/me', '/auth/me', '/vdauth/me', '/vdme', '/me'], authenticateToken, (req, res) => {
+  const expiresAt = resolveVerifiedTokenExpiryMs(req.user);
+  if (expiresAt === null) {
+    clearAuthCookies(res);
+    return res.status(401).json({ valid: false, message: "Session expired or invalid" });
+  }
   const db = readDB();
   const user = (db.users || []).find(u => String(u.id) === String(req.user.id)) || req.user;
   res.json({
+    valid: true,
+    expiresAt,
     user: {
       id: user.id,
       name: user.name,
@@ -644,20 +716,9 @@ app.post('/api/auth/change-password', authenticateToken, (req, res) => {
   const { oldPassword, newPassword } = req.body;
   if (!oldPassword || !newPassword) return res.status(400).json({ message: "Both old and new passwords are required" });
 
-  if (newPassword.length < 6) {
-    return res.status(400).json({ message: "Password must be at least 6 characters long" });
-  }
-  if (!/[A-Z]/.test(newPassword)) {
-    return res.status(400).json({ message: "Password must contain at least one uppercase letter (A-Z)" });
-  }
-  if (!/[a-z]/.test(newPassword)) {
-    return res.status(400).json({ message: "Password must contain at least one lowercase letter (a-z)" });
-  }
-  if (!/[0-9]/.test(newPassword)) {
-    return res.status(400).json({ message: "Password must contain at least one number (0-9)" });
-  }
-  if (!/[^A-Za-z0-9]/.test(newPassword)) {
-    return res.status(400).json({ message: "Password must contain at least one special character (!@#$%^&*...)" });
+  const passwordError = validatePasswordPolicy(newPassword);
+  if (passwordError) {
+    return res.status(400).json({ message: passwordError });
   }
 
   const db = readDB();
@@ -674,19 +735,185 @@ app.post('/api/auth/change-password', authenticateToken, (req, res) => {
   res.json({ message: "Password updated successfully" });
 });
 
-app.all(['/api/auth/forgot-password', '/vdauth/forgot-password', '/vdforgot-password'], (req, res) => {
-  const { email } = req.body || {};
+// Shared Password Policy Validator (consistent with frontend passwordPolicy.js)
+function validatePasswordPolicy(password) {
+  if (!password || typeof password !== 'string' || password.length < 6) {
+    return 'Password must be at least 6 characters long';
+  }
+  if (!/[A-Z]/.test(password)) {
+    return 'Password must contain at least one uppercase letter (A-Z)';
+  }
+  if (!/[a-z]/.test(password)) {
+    return 'Password must contain at least one lowercase letter (a-z)';
+  }
+  if (!/[0-9]/.test(password)) {
+    return 'Password must contain at least one number (0-9)';
+  }
+  if (!/[^A-Za-z0-9]/.test(password)) {
+    return 'Password must contain at least one special character (!@#$%^&*...)';
+  }
+  return null;
+}
+
+// Store SHA-256 hashes of time-limited password reset tokens (15 minute TTL)
+const PASSWORD_RESET_TTL_MS = 15 * 60 * 1000;
+const passwordResetTokens = new Map();
+
+function hashResetToken(rawToken) {
+  return crypto.createHash('sha256').update(String(rawToken)).digest('hex');
+}
+
+function issuePasswordResetToken(user) {
+  // Invalidate any prior active reset tokens for this user
+  for (const [tokenHash, entry] of passwordResetTokens.entries()) {
+    if (String(entry.userId) === String(user.id) || entry.expiresAt <= Date.now()) {
+      passwordResetTokens.delete(tokenHash);
+    }
+  }
+
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  const expiresAt = Date.now() + PASSWORD_RESET_TTL_MS;
+  passwordResetTokens.set(hashResetToken(rawToken), {
+    userId: user.id,
+    email: user.email,
+    expiresAt,
+  });
+
+  return { rawToken, expiresAt };
+}
+
+function dispatchPasswordResetEmail(email, rawToken, expiresAt) {
+  // In local/dev environments without an SMTP provider, dispatch details via server mail log
+  console.info(
+    `[Password Reset Email] To: ${email} | Expires: ${new Date(expiresAt).toISOString()} | Token length: ${rawToken.length}`
+  );
+}
+
+app.all(['/api/auth/forgot-password', '/vdauth/forgot-password', '/vdforgot-password'], authRateLimiter, (req, res) => {
+  const rawEmail = (req.body && req.body.email) || '';
+  const email = String(decryptPayload(rawEmail) || rawEmail).trim().toLowerCase();
+
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({
+      status: 400,
+      message: 'Please provide a valid registered email address.'
+    });
+  }
+
+  const db = readDB();
+  const user = (db.users || []).find(
+    (u) => u.email && String(u.email).trim().toLowerCase() === email && u.status !== 'disabled'
+  );
+
+  if (user) {
+    const { rawToken, expiresAt } = issuePasswordResetToken(user);
+    dispatchPasswordResetEmail(user.email, rawToken, expiresAt);
+  }
+
+  // Never expose reset tokens in HTTP responses or leak whether an email exists
   return res.json({
     status: 200,
-    message: `Password reset instructions sent to ${email || 'email'}. Use reset token: RESET-MOCK-123`,
-    resetToken: "RESET-MOCK-123"
+    success: true,
+    message: 'If an account is registered with that email address, password reset instructions have been sent.'
   });
 });
 
-app.all(['/api/auth/reset-password', '/vdauth/reset-password', '/vdreset-password'], (req, res) => {
+app.all(['/api/auth/reset-password', '/vdauth/reset-password', '/vdreset-password'], authRateLimiter, (req, res) => {
+  const body = req.body || {};
+  const rawToken = body.resetToken || body.reset_token || '';
+  const rawEmail = body.email ? String(decryptPayload(body.email) || body.email).trim().toLowerCase() : '';
+  const rawPassword = body.newPassword || body.password || '';
+  const plainPassword = String(decryptPayload(rawPassword) || rawPassword);
+
+  const passwordError = validatePasswordPolicy(plainPassword);
+  if (passwordError) {
+    return res.status(400).json({
+      status: 400,
+      message: passwordError
+    });
+  }
+
+  const db = readDB();
+  let targetUser = null;
+
+  if (rawToken) {
+    const tokenHash = hashResetToken(String(rawToken).trim());
+    const entry = passwordResetTokens.get(tokenHash);
+
+    if (!entry || Date.now() > entry.expiresAt) {
+      if (entry) passwordResetTokens.delete(tokenHash);
+      return res.status(400).json({
+        status: 400,
+        message: 'Invalid or expired password reset token.'
+      });
+    }
+
+    if (rawEmail && String(entry.email).toLowerCase() !== rawEmail) {
+      return res.status(400).json({
+        status: 400,
+        message: 'Reset token does not match the supplied email address.'
+      });
+    }
+
+    targetUser = (db.users || []).find((u) => String(u.id) === String(entry.userId));
+    if (!targetUser) {
+      passwordResetTokens.delete(tokenHash);
+      return res.status(404).json({
+        status: 404,
+        message: 'User account not found.'
+      });
+    }
+
+    // Consume token immediately so it cannot be reused
+    passwordResetTokens.delete(tokenHash);
+  } else {
+    // Allow authenticated profile password updates when verified JWT matches target email
+    let authToken = null;
+    if (req.cookies) {
+      authToken = req.cookies.accessToken || req.cookies.admin_accessToken;
+    }
+    if (!authToken && req.headers['authorization']) {
+      const hdr = req.headers['authorization'];
+      authToken = hdr.startsWith('Bearer ') ? hdr.substring(7) : hdr;
+    }
+
+    if (!authToken) {
+      return res.status(400).json({
+        status: 400,
+        message: 'A valid password reset token is required.'
+      });
+    }
+
+    try {
+      const decoded = jwt.verify(authToken, JWT_SECRET);
+      targetUser = (db.users || []).find(
+        (u) =>
+          String(u.id) === String(decoded.id) &&
+          (!rawEmail || String(u.email).toLowerCase() === rawEmail)
+      );
+    } catch (jwtErr) {
+      return res.status(401).json({
+        status: 401,
+        message: 'Invalid or expired session. Please request a password reset token.'
+      });
+    }
+
+    if (!targetUser) {
+      return res.status(404).json({
+        status: 404,
+        message: 'User account not found.'
+      });
+    }
+  }
+
+  targetUser.password = bcrypt.hashSync(plainPassword, 10);
+  writeDB(db);
+  addNotification(targetUser.id, 'Password Reset', 'Your password was updated successfully.');
+
   return res.json({
     status: 200,
-    message: "Password reset successfully. Please login with your new password."
+    success: true,
+    message: 'Password reset successfully. Please login with your new password.'
   });
 });
 
@@ -817,6 +1044,11 @@ const handleVdCategories = (req, res) => {
     return res.json(allSub);
   }
   if (formstep === 'addSubCategory') {
+    const token = extractTokenFromRequest(req);
+    const decoded = verifyTokenPayload(token, { jwtSecret: JWT_SECRET, jwtRefreshSecret: JWT_REFRESH_SECRET });
+    if (!decoded || !['super_admin', 'admin', 'author_admin'].includes(decoded.role)) {
+      return res.status(403).json({ message: 'Admin authorization required to modify subcategories' });
+    }
     const db = readDB();
     const catId = String(req.body.cat_id || req.body.category_id || '');
     const name = String(req.body.name || '').trim();
@@ -843,6 +1075,11 @@ const handleVdCategories = (req, res) => {
     });
   }
   if (formstep === 'editSubCategory') {
+    const token = extractTokenFromRequest(req);
+    const decoded = verifyTokenPayload(token, { jwtSecret: JWT_SECRET, jwtRefreshSecret: JWT_REFRESH_SECRET });
+    if (!decoded || !['super_admin', 'admin', 'author_admin'].includes(decoded.role)) {
+      return res.status(403).json({ message: 'Admin authorization required to modify subcategories' });
+    }
     const db = readDB();
     const id = req.body.id;
     const catId = String(req.body.cat_id || '');
@@ -858,6 +1095,11 @@ const handleVdCategories = (req, res) => {
     return res.json({ success: true, message: "Sub category updated successfully" });
   }
   if (formstep === 'deleteSubCategory') {
+    const token = extractTokenFromRequest(req);
+    const decoded = verifyTokenPayload(token, { jwtSecret: JWT_SECRET, jwtRefreshSecret: JWT_REFRESH_SECRET });
+    if (!decoded || !['super_admin', 'admin', 'author_admin'].includes(decoded.role)) {
+      return res.status(403).json({ message: 'Admin authorization required to modify subcategories' });
+    }
     const db = readDB();
     const id = req.body.id;
     const rawCategories = db.categories || [];
@@ -878,6 +1120,11 @@ app.post('/webhook/vdcategories', handleVdCategories);
 
 // ================= DRAFTS MODULE =================
 const handleVdDrafts = (req, res) => {
+  const token = extractTokenFromRequest(req);
+  const decoded = verifyTokenPayload(token, { jwtSecret: JWT_SECRET, jwtRefreshSecret: JWT_REFRESH_SECRET });
+  if (!decoded || !['super_admin', 'admin', 'author_admin'].includes(decoded.role)) {
+    return res.status(403).json({ message: 'Admin authorization required for course drafts' });
+  }
   const db = readDB();
   if (!db.course_drafts) {
     db.course_drafts = [];
@@ -915,6 +1162,11 @@ app.post('/webhook/vdDrafts', handleVdDrafts);
 
 // ================= BULK UPLOAD MODULE =================
 const handleVdBulkUpload = (req, res) => {
+  const token = extractTokenFromRequest(req);
+  const decoded = verifyTokenPayload(token, { jwtSecret: JWT_SECRET, jwtRefreshSecret: JWT_REFRESH_SECRET });
+  if (!decoded || !['super_admin', 'admin'].includes(decoded.role)) {
+    return res.status(403).json({ message: 'Admin authorization required for bulk upload' });
+  }
   const formstep = req.body?.formstep || req.body?.formStep || 'bulk_upload';
   const testStatus = req.headers['x-test-status'] || req.query?.testStatus;
 
@@ -1276,6 +1528,10 @@ app.post('/api/users', authenticateToken, authorizeRoles('super_admin', 'admin')
   if (!name || !email || !mobile || !password) {
     return res.status(400).json({ message: "All fields are required" });
   }
+  const passwordError = validatePasswordPolicy(password);
+  if (passwordError) {
+    return res.status(400).json({ message: passwordError });
+  }
 
   const db = readDB();
   if (db.users.some(u => u.email.toLowerCase() === email.toLowerCase())) {
@@ -1336,6 +1592,10 @@ app.post('/api/admins', authenticateToken, authorizeRoles('super_admin'), (req, 
   const { name, email, mobile, password, country_code, dial_code } = req.body;
   if (!name || !email || !mobile || !password) {
     return res.status(400).json({ message: "All fields are required" });
+  }
+  const passwordError = validatePasswordPolicy(password);
+  if (passwordError) {
+    return res.status(400).json({ message: passwordError });
   }
 
   const db = readDB();
@@ -1914,6 +2174,17 @@ app.get('/api/videos/:id', authenticateToken, (req, res) => {
   res.json(video);
 });
 
+// ================= GLOBAL CATALOG SEARCH =================
+
+app.all(['/api/search', '/search', '/vdsearch', '/webhook/search'], authenticateToken, (req, res) => {
+  const db = readDB();
+  const q = req.query.q || req.query.query || req.body?.q || req.body?.query || req.body?.keyword || '';
+  const limit = req.query.limit || req.body?.limit || 5;
+  const page = req.query.page || req.body?.page || 1;
+  const results = executeCatalogSearch(db, { q, limit, page });
+  return res.json(results);
+});
+
 // ================= DASHBOARDS & ANALYTICS =================
 
 app.get('/api/dashboard/super-admin', authenticateToken, authorizeRoles('super_admin'), (req, res) => {
@@ -2282,17 +2553,15 @@ app.get('/api/dashboard/user', authenticateToken, authorizeRoles('user'), (req, 
 const handleVdNotification = (req, res) => {
   const db = readDB();
   const formstep = req.body.formstep || req.body.formStep;
-  const token = req.body.token;
+  const token = extractTokenFromRequest(req);
+  const decoded = verifyTokenPayload(token, { jwtSecret: JWT_SECRET, jwtRefreshSecret: JWT_REFRESH_SECRET });
 
-  let userId = null;
-  if (token) {
-    try {
-      const decoded = jwt.verify(token, JWT_SECRET);
-      userId = decoded.id;
-    } catch (e) {}
-  }
+  let userId = decoded ? decoded.id : null;
   if (!userId && req.user) {
     userId = req.user.id;
+  }
+  if (!userId) {
+    return res.status(401).json({ message: 'Authentication required' });
   }
 
   if (!db.user_notification_reads) {
@@ -2369,31 +2638,20 @@ app.post('/webhook/vdnotifications', handleVdNotification);
 const handleVdUser = (req, res) => {
   const db = readDB();
   const formstep = req.body.formstep || req.body.formStep;
-  const token = req.body.token;
+  const token = extractTokenFromRequest(req);
+  const decoded = verifyTokenPayload(token, { jwtSecret: JWT_SECRET, jwtRefreshSecret: JWT_REFRESH_SECRET });
 
-  let userId = null;
-  if (token) {
-    try {
-      const decoded = jwt.verify(token, JWT_SECRET);
-      userId = decoded.id;
-    } catch (e) {}
-  }
+  let userId = decoded ? decoded.id : null;
   if (!userId && req.user) {
     userId = req.user.id;
   }
 
   // --- ME / SESSION VERIFICATION API (vdUser: formstep = me) ---
   if (formstep === 'me' || formstep === 'getMe' || formstep === 'authMe') {
-    let targetUser = null;
-    if (userId) {
-      targetUser = (db.users || []).find(u => String(u.id) === String(userId));
+    if (!userId) {
+      return res.status(401).json({ message: "Authentication required" });
     }
-    if (!targetUser && req.body.email) {
-      targetUser = (db.users || []).find(u => u.email && u.email.toLowerCase() === req.body.email.toLowerCase());
-    }
-    if (!targetUser && (db.users || []).length > 0) {
-      targetUser = (db.users || []).find(u => u.role === 'user') || db.users[0];
-    }
+    const targetUser = (db.users || []).find(u => String(u.id) === String(userId));
     if (!targetUser) {
       return res.status(401).json({ message: "Session invalid or user not found" });
     }
@@ -2413,21 +2671,18 @@ const handleVdUser = (req, res) => {
 
   // --- GET PROFILE API (vdUser: formstep = getProfile) ---
   if (formstep === 'getProfile' || formstep === 'getprofile') {
-    let targetUser = null;
-    if (userId) {
-      targetUser = (db.users || []).find(u => String(u.id) === String(userId));
+    if (!userId) {
+      return res.status(401).json({ message: "Authentication required" });
     }
-    if (!targetUser && req.body.email) {
-      targetUser = (db.users || []).find(u => u.email && u.email.toLowerCase() === req.body.email.toLowerCase());
-    }
-    if (!targetUser && (db.users || []).length > 0) {
-      targetUser = (db.users || []).find(u => u.role === 'user') || db.users[0];
+    const targetUser = (db.users || []).find(u => String(u.id) === String(userId));
+    if (!targetUser) {
+      return res.status(404).json({ message: "User profile not found" });
     }
 
-    const name = targetUser ? targetUser.name : 'Learner User';
-    const email = targetUser ? targetUser.email : 'user@lurnax.com';
-    const phonenumber = targetUser ? (targetUser.phonenumber || targetUser.mobile || '+91 98765 43210') : '+91 98765 43210';
-    const bio = targetUser ? (targetUser.bio || '') : '';
+    const name = targetUser.name || 'Learner User';
+    const email = targetUser.email || '';
+    const phonenumber = targetUser.phonenumber || targetUser.mobile || '';
+    const bio = targetUser.bio || '';
 
     return res.status(200).json({
       success: true,
@@ -2437,60 +2692,50 @@ const handleVdUser = (req, res) => {
       mobile: phonenumber,
       bio,
       user: {
-        id: targetUser ? targetUser.id : userId,
+        id: targetUser.id,
         name,
         email,
         phonenumber,
         mobile: phonenumber,
         bio,
-        role: targetUser ? targetUser.role : 'user',
-        avatar: targetUser ? targetUser.avatar : null
+        role: targetUser.role,
+        avatar: targetUser.avatar || null
       }
     });
   }
 
   // --- SAVE PROFILE API (vdUser: formstep = saveProfile) ---
   if (formstep === 'saveProfile' || formstep === 'saveprofile' || formstep === 'updateProfile') {
-    let userToUpdate = null;
-    if (userId) {
-      userToUpdate = (db.users || []).find(u => String(u.id) === String(userId));
+    if (!userId) {
+      return res.status(401).json({ message: "Authentication required" });
     }
-    if (!userToUpdate && req.body.email) {
-      userToUpdate = (db.users || []).find(u => u.email && u.email.toLowerCase() === req.body.email.toLowerCase());
-    }
-    if (!userToUpdate && (db.users || []).length > 0) {
-      userToUpdate = (db.users || []).find(u => u.role === 'user') || db.users[0];
+    const userToUpdate = (db.users || []).find(u => String(u.id) === String(userId));
+    if (!userToUpdate) {
+      return res.status(404).json({ message: "User profile not found" });
     }
 
-    const updatedName = req.body.name || (userToUpdate ? userToUpdate.name : '');
-    const updatedPhone = req.body.phonenumber || req.body.mobile || req.body.phone || (userToUpdate ? (userToUpdate.phonenumber || userToUpdate.mobile) : '');
-    const updatedBio = req.body.bio !== undefined ? req.body.bio : (userToUpdate ? (userToUpdate.bio || '') : '');
+    const updatedName = req.body.name || userToUpdate.name || '';
+    const updatedPhone = req.body.phonenumber || req.body.mobile || req.body.phone || userToUpdate.phonenumber || userToUpdate.mobile || '';
+    const updatedBio = req.body.bio !== undefined ? req.body.bio : (userToUpdate.bio || '');
 
-    if (userToUpdate) {
-      if (updatedName) userToUpdate.name = updatedName;
-      userToUpdate.phonenumber = updatedPhone;
-      userToUpdate.mobile = updatedPhone;
-      userToUpdate.bio = updatedBio;
-      writeDB(db);
-    }
+    if (updatedName) userToUpdate.name = String(updatedName).trim();
+    userToUpdate.phonenumber = updatedPhone;
+    userToUpdate.mobile = updatedPhone;
+    userToUpdate.bio = updatedBio;
+    writeDB(db);
 
+    const safeUpdatedUser = sanitizeUserRecord(userToUpdate);
     return res.status(200).json({
       success: true,
       message: 'Profile saved successfully via vdUser',
       data: {
-        id: userId || (userToUpdate ? userToUpdate.id : null),
-        name: updatedName,
+        id: userToUpdate.id,
+        name: userToUpdate.name,
         phonenumber: updatedPhone,
         mobile: updatedPhone,
         bio: updatedBio
       },
-      user: userToUpdate || {
-        id: userId,
-        name: updatedName,
-        phonenumber: updatedPhone,
-        mobile: updatedPhone,
-        bio: updatedBio
-      }
+      user: safeUpdatedUser
     });
   }
 

@@ -1,8 +1,8 @@
 import React, { useState, useMemo } from 'react';
 import PremiumSelect from './PremiumSelect';
 import { formatDate } from '../utils/dateFormatter';
-import { getUserStatusConfig, USER_STATUS_CONFIG } from '../utils/statusConfig';
-export { getUserStatusConfig, USER_STATUS_CONFIG };
+import { getUserStatusConfig } from '../utils/statusConfig';
+export { getUserStatusConfig, USER_STATUS_CONFIG } from '../utils/statusConfig';
 
 // Helper for Initials Avatar
 export const UserAvatar = ({ name = '', index = 0, style = {} }) => {
@@ -80,22 +80,15 @@ export const TableStatusBadge = ({ status, style = {} }) => {
 
 export const UserStatusBadge = TableStatusBadge;
 
+const getRoleBadgeColors = (roleLower) => {
+  if (roleLower.includes('super')) return { bg: '#f3e8ff', color: '#7e22ce' };
+  if (roleLower.includes('admin')) return { bg: '#e0f2fe', color: '#0369a1' };
+  return { bg: '#fef3c7', color: '#b45309' };
+};
+
 // Helper for Role Badge
 export const TableRoleBadge = ({ role = 'User', style = {} }) => {
-  const r = String(role).toLowerCase();
-  let bg = '#fef3c7';
-  let color = '#b45309';
-
-  if (r.includes('super')) {
-    bg = '#f3e8ff';
-    color = '#7e22ce';
-  } else if (r.includes('admin')) {
-    bg = '#e0f2fe';
-    color = '#0369a1';
-  } else if (r.includes('editor')) {
-    bg = '#fef3c7';
-    color = '#b45309';
-  }
+  const { bg, color } = getRoleBadgeColors(String(role).toLowerCase());
 
   return (
     <span style={{
@@ -164,6 +157,213 @@ export const TableActionButton = ({ icon, onClick, title, type = 'secondary', st
   );
 };
 
+const matchesStatusOption = (item, statusFilter) => {
+  if (!statusFilter || statusFilter === 'All') return true;
+  if (!item) return false;
+  const targetStatus = statusFilter.toLowerCase();
+  const s = String(item.status || item.active || '').toLowerCase();
+  if (targetStatus === 'active') {
+    return s === 'active' || s === 'true' || item.status === true;
+  }
+  if (targetStatus === 'inactive') {
+    return s === 'inactive' || s === 'false' || item.status === false;
+  }
+  return s === targetStatus;
+};
+
+const isSearchablePrimitive = (val) =>
+  typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean';
+
+const matchesSearchTerm = (item, normalizedQuery) => {
+  if (!normalizedQuery) return true;
+  if (item === null || item === undefined) return false;
+  if (typeof item === 'string' || typeof item === 'number') {
+    return String(item).toLowerCase().includes(normalizedQuery);
+  }
+  if (typeof item === 'object') {
+    return Object.values(item).some(
+      (val) => val !== null && val !== undefined && isSearchablePrimitive(val) && String(val).toLowerCase().includes(normalizedQuery)
+    );
+  }
+  return false;
+};
+
+const resolveLabelNamedField = (item, labelStr) => {
+  if (labelStr.includes('name') || labelStr.includes('admin') || labelStr.includes('user')) {
+    if (item.name) return item.name;
+    if (item.first_name) return `${item.first_name} ${item.last_name || ''}`;
+    if (item.title) return item.title;
+  }
+  if (labelStr.includes('email')) return item.email;
+  if (labelStr.includes('mobile') || labelStr.includes('phone')) return item.phonenumber || item.mobile || item.phone;
+  if (labelStr.includes('status')) return item.status;
+  if (labelStr.includes('role')) return item.role;
+  if (labelStr.includes('date') || labelStr.includes('time') || labelStr.includes('created')) {
+    return formatDate(item.date || item.timestamp || item.created_at || item.submitted_at || item.watched_at);
+  }
+  return undefined;
+};
+
+const toDerivedKeys = (labelStr) => {
+  const words = labelStr.split(/[^a-zA-Z0-9]+/).filter(Boolean);
+  const camelKey = words
+    .map((word, idx) => (idx === 0 ? word.toLowerCase() : word[0].toUpperCase() + word.slice(1).toLowerCase()))
+    .join('');
+  const snakeKey = words.join('_');
+  return { camelKey, snakeKey };
+};
+
+const getSortKeyForItem = (item, headerObj, colIndex) => {
+  if (!item || typeof item !== 'object') return item;
+
+  if (typeof headerObj === 'object' && (headerObj.key || headerObj.field)) {
+    const explicitKey = headerObj.key || headerObj.field;
+    if (item[explicitKey] !== undefined) return item[explicitKey];
+  }
+
+  const labelStr = (typeof headerObj === 'object' ? headerObj.label : String(headerObj)).toLowerCase().trim();
+  const namedVal = resolveLabelNamedField(item, labelStr);
+  if (namedVal !== undefined) return namedVal;
+
+  const { camelKey, snakeKey } = toDerivedKeys(labelStr);
+  if (camelKey && item[camelKey] !== undefined) return item[camelKey];
+  if (snakeKey && item[snakeKey] !== undefined) return item[snakeKey];
+  if (item[labelStr] !== undefined) return item[labelStr];
+
+  const keys = Object.keys(item);
+  return keys[colIndex] !== undefined ? item[keys[colIndex]] : '';
+};
+
+const buildHeaderEntries = (headers) => {
+  const seen = new Map();
+  return headers.map((header) => {
+    const baseId = typeof header === 'object' ? (header?.key || header?.field || header?.label || 'col') : String(header || 'col');
+    const count = (seen.get(baseId) || 0) + 1;
+    seen.set(baseId, count);
+    return { header, stableKey: count === 1 ? baseId : `${baseId}-${count}` };
+  });
+};
+
+const buildPaginationTokens = (totalPages, activePage) => {
+  const tokens = [];
+  for (let i = 1; i <= totalPages; i++) {
+    if (totalPages <= 5 || i === 1 || i === totalPages || Math.abs(i - activePage) <= 1) {
+      tokens.push({ id: `page-${i}`, value: i });
+    } else if (tokens.at(-1)?.value !== '...') {
+      tokens.push({ id: tokens.length === 1 ? 'dots-start' : 'dots-end', value: '...' });
+    }
+  }
+  return tokens;
+};
+
+const SortIndicator = ({ isSorted, sortDirection }) => {
+  if (!isSorted) {
+    return <i className="fa-solid fa-sort" style={{ opacity: 0.5 }} />;
+  }
+  if (sortDirection === 'asc') {
+    return <i className="fa-solid fa-sort-up" />;
+  }
+  return <i className="fa-solid fa-sort-down" />;
+};
+
+const TableHeaderCell = ({
+  header,
+  index,
+  totalHeaders,
+  sortColumnIndex,
+  sortDirection,
+  onHeaderClick
+}) => {
+  const label = typeof header === 'object' ? header.label : header;
+  const isSortable = typeof header === 'object' ? header.sortable !== false : true;
+  const canSort = isSortable && label !== '#' && !label.toLowerCase().includes('action') && label.trim() !== '';
+  const isSorted = Boolean(sortColumnIndex === index && sortDirection);
+
+  return (
+    <th
+      onClick={() => canSort && onHeaderClick(index, header)}
+      style={{
+        padding: '16px 20px',
+        textAlign: 'left',
+        fontSize: '12px',
+        fontWeight: 700,
+        letterSpacing: '0.6px',
+        textTransform: 'uppercase',
+        color: '#7c3aed',
+        backgroundColor: '#f3e8ff',
+        borderBottom: 'none',
+        borderTopLeftRadius: index === 0 ? '12px' : '0',
+        borderBottomLeftRadius: index === 0 ? '12px' : '0',
+        borderTopRightRadius: index === totalHeaders - 1 ? '12px' : '0',
+        borderBottomRightRadius: index === totalHeaders - 1 ? '12px' : '0',
+        cursor: canSort ? 'pointer' : 'default',
+        userSelect: 'none',
+        whiteSpace: 'nowrap',
+        transition: 'all 0.2s ease',
+        ...(typeof header === 'object' ? header.style : {})
+      }}
+      className={typeof header === 'object' ? header.className : ''}
+      title={canSort ? `Click to sort by ${label}` : undefined}
+    >
+      <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+        <span>{label}</span>
+        {canSort && (
+          <span style={{ fontSize: '11px', opacity: isSorted ? 1 : 0.4 }}>
+            <SortIndicator isSorted={isSorted} sortDirection={sortDirection} />
+          </span>
+        )}
+      </div>
+    </th>
+  );
+};
+
+const renderTableBody = ({
+  columnCount,
+  currentData,
+  renderRow,
+  startIndex,
+  emptyMessage,
+  hasActiveFilters,
+  onResetFilters
+}) => {
+  if (currentData.length > 0) {
+    return currentData.map((item, index) => renderRow(item, startIndex + index));
+  }
+
+  return (
+    <tr>
+      <td colSpan={columnCount} style={{ textAlign: 'center', padding: '56px 16px', color: '#94a3b8' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px', justifyContent: 'center' }}>
+          <div style={{
+            width: '60px',
+            height: '60px',
+            borderRadius: '50%',
+            background: '#f8fafc',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            fontSize: '24px',
+            border: '1px solid #e2e8f0'
+          }}>
+            <i className="fa-solid fa-folder-open" style={{ color: '#6e56f8' }} />
+          </div>
+          <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-primary, #1e293b)' }}>{emptyMessage}</span>
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={onResetFilters}
+              className="btn btn-secondary"
+              style={{ padding: '6px 14px', fontSize: '12px', marginTop: '4px' }}
+            >
+              Reset Filters
+            </button>
+          )}
+        </div>
+      </td>
+    </tr>
+  );
+};
+
 const PaginatedTable = ({ 
   headers = [], 
   data = [], 
@@ -189,84 +389,11 @@ const PaginatedTable = ({
 
   // Real-time Filtering (Search + Status Filter)
   const filteredData = useMemo(() => {
-    let result = data;
-
-    // Status Filter
-    if (statusFilter && statusFilter !== 'All') {
-      const targetStatus = statusFilter.toLowerCase();
-      result = result.filter(item => {
-        if (!item) return false;
-        const s = String(item.status || item.active || '').toLowerCase();
-        if (targetStatus === 'active') {
-          return s === 'active' || s === 'true' || item.status === true;
-        }
-        if (targetStatus === 'inactive') {
-          return s === 'inactive' || s === 'false' || item.status === false;
-        }
-        return s === targetStatus;
-      });
-    }
-
-    // Search Query Filter
-    if (searchQuery && searchQuery.trim()) {
-      const q = searchQuery.toLowerCase().trim();
-      result = result.filter(item => {
-        if (item === null || item === undefined) return false;
-        if (typeof item === 'string' || typeof item === 'number') {
-          return String(item).toLowerCase().includes(q);
-        }
-        if (typeof item === 'object') {
-          return Object.values(item).some(val => {
-            if (val === null || val === undefined) return false;
-            if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
-              return String(val).toLowerCase().includes(q);
-            }
-            return false;
-          });
-        }
-        return false;
-      });
-    }
-
-    return result;
+    const normalizedQuery = searchQuery?.trim().toLowerCase() || '';
+    return data.filter(
+      (item) => matchesStatusOption(item, statusFilter) && matchesSearchTerm(item, normalizedQuery)
+    );
   }, [data, searchQuery, statusFilter]);
-
-  // Extract sort key
-  const getSortKeyForItem = (item, headerObj, colIndex) => {
-    if (!item || typeof item !== 'object') return item;
-    
-    if (typeof headerObj === 'object' && (headerObj.key || headerObj.field)) {
-      const k = headerObj.key || headerObj.field;
-      if (item[k] !== undefined) return item[k];
-    }
-    
-    const labelStr = (typeof headerObj === 'object' ? headerObj.label : String(headerObj)).toLowerCase().trim();
-    
-    if (labelStr.includes('name') || labelStr.includes('admin') || labelStr.includes('user')) {
-      if (item.name) return item.name;
-      if (item.first_name) return `${item.first_name} ${item.last_name || ''}`;
-      if (item.title) return item.title;
-    }
-    if (labelStr.includes('email')) return item.email;
-    if (labelStr.includes('mobile') || labelStr.includes('phone')) return item.phonenumber || item.mobile || item.phone;
-    if (labelStr.includes('status')) return item.status;
-    if (labelStr.includes('role')) return item.role;
-    if (labelStr.includes('date') || labelStr.includes('time') || labelStr.includes('created')) {
-      const rawDate = item.date || item.timestamp || item.created_at || item.submitted_at || item.watched_at;
-      return formatDate(rawDate);
-    }
-
-    const camelKey = labelStr.replace(/[^a-zA-Z0-9]+(.)/g, (m, chr) => chr.toUpperCase());
-    const snakeKey = labelStr.replace(/[^a-zA-Z0-9]+/g, '_');
-    if (item[camelKey] !== undefined) return item[camelKey];
-    if (item[snakeKey] !== undefined) return item[snakeKey];
-    if (item[labelStr] !== undefined) return item[labelStr];
-
-    const keys = Object.keys(item);
-    if (keys[colIndex] !== undefined) return item[keys[colIndex]];
-
-    return '';
-  };
 
   // Sorting
   const sortedData = useMemo(() => {
@@ -283,7 +410,7 @@ const PaginatedTable = ({
 
       const numA = Number(valA);
       const numB = Number(valB);
-      if (!isNaN(numA) && !isNaN(numB) && typeof valA !== 'boolean' && typeof valB !== 'boolean') {
+      if (!Number.isNaN(numA) && !Number.isNaN(numB) && typeof valA !== 'boolean' && typeof valB !== 'boolean') {
         return sortDirection === 'asc' ? numA - numB : numB - numA;
       }
 
@@ -297,7 +424,7 @@ const PaginatedTable = ({
   // Pagination calculation
   const totalItems = sortedData.length;
   const totalPages = Math.ceil(totalItems / itemsPerPage) || 1;
-  const activePage = currentPage > totalPages ? 1 : (currentPage < 1 ? 1 : currentPage);
+  const activePage = currentPage > totalPages ? 1 : Math.max(1, currentPage);
 
   const startIndex = (activePage - 1) * itemsPerPage;
   const endIndex = startIndex + itemsPerPage;
@@ -324,18 +451,6 @@ const PaginatedTable = ({
     }
   };
 
-  const getPageNumbers = () => {
-    const pages = [];
-    for (let i = 1; i <= totalPages; i++) {
-      if (totalPages <= 5 || i === 1 || i === totalPages || Math.abs(i - activePage) <= 1) {
-        pages.push(i);
-      } else if (pages[pages.length - 1] !== '...') {
-        pages.push('...');
-      }
-    }
-    return pages;
-  };
-
   // Export handler default CSV export
   const handleExportCSV = () => {
     if (onExport) {
@@ -348,7 +463,7 @@ const PaginatedTable = ({
       const keys = Object.keys(first).filter(k => typeof first[k] !== 'object' && typeof first[k] !== 'function');
       const csvContent = "data:text/csv;charset=utf-8," 
         + keys.join(",") + "\n"
-        + sortedData.map(row => keys.map(k => `"${String(row[k] || '').replace(/"/g, '""')}"`).join(",")).join("\n");
+        + sortedData.map(row => keys.map(k => `"${String(row[k] || '').replaceAll('"', '""')}"`).join(",")).join("\n");
       
       const encodedUri = encodeURI(csvContent);
       const link = document.createElement("a");
@@ -356,11 +471,14 @@ const PaginatedTable = ({
       link.setAttribute("download", `table_export_${Date.now()}.csv`);
       document.body.appendChild(link);
       link.click();
-      document.body.removeChild(link);
+      link.remove();
     } catch (e) {
       console.error("Export failed:", e);
     }
   };
+
+  const headerEntries = buildHeaderEntries(headers);
+  const pageTokens = buildPaginationTokens(totalPages, activePage);
 
   return (
     <div style={{
@@ -497,7 +615,7 @@ const PaginatedTable = ({
                 e.currentTarget.style.color = 'var(--text-primary, #ffffff)';
               }}
             >
-              <i className="fa-solid fa-download" style={{ fontSize: '13px', color: '#64748b' }}></i>
+              <i className="fa-solid fa-download" style={{ fontSize: '13px', color: '#64748b' }} />{' '}
               Export
             </button>
           )}
@@ -514,95 +632,32 @@ const PaginatedTable = ({
         <table className={tableClassName} style={{ width: '100%', borderCollapse: 'separate', borderSpacing: 0, ...tableStyle }}>
           <thead>
             <tr style={{ background: '#f3e8ff' }}>
-              {headers.map((h, i) => {
-                const label = typeof h === 'object' ? h.label : h;
-                const isSortable = typeof h === 'object' ? h.sortable !== false : true;
-                const canSort = isSortable && label !== '#' && !label.toLowerCase().includes('action') && label.trim() !== '';
-                const isSorted = sortColumnIndex === i && sortDirection;
-
-                return (
-                  <th 
-                    key={i} 
-                    onClick={() => canSort && handleHeaderClick(i, h)}
-                    style={{
-                      padding: '16px 20px',
-                      textAlign: 'left',
-                      fontSize: '12px',
-                      fontWeight: 700,
-                      letterSpacing: '0.6px',
-                      textTransform: 'uppercase',
-                      color: '#7c3aed',
-                      backgroundColor: '#f3e8ff',
-                      borderBottom: 'none',
-                      borderTopLeftRadius: i === 0 ? '12px' : '0',
-                      borderBottomLeftRadius: i === 0 ? '12px' : '0',
-                      borderTopRightRadius: i === headers.length - 1 ? '12px' : '0',
-                      borderBottomRightRadius: i === headers.length - 1 ? '12px' : '0',
-                      cursor: canSort ? 'pointer' : 'default',
-                      userSelect: 'none',
-                      whiteSpace: 'nowrap',
-                      transition: 'all 0.2s ease',
-                      ...(typeof h === 'object' ? h.style : {})
-                    }}
-                    className={typeof h === 'object' ? h.className : ''}
-                    title={canSort ? `Click to sort by ${label}` : undefined}
-                  >
-                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                      <span>{label}</span>
-                      {canSort && (
-                        <span style={{ fontSize: '11px', opacity: isSorted ? 1 : 0.4 }}>
-                          {isSorted ? (
-                            sortDirection === 'asc' ? (
-                              <i className="fa-solid fa-sort-up"></i>
-                            ) : (
-                              <i className="fa-solid fa-sort-down"></i>
-                            )
-                          ) : (
-                            <i className="fa-solid fa-sort" style={{ opacity: 0.5 }}></i>
-                          )}
-                        </span>
-                      )}
-                    </div>
-                  </th>
-                );
-              })}
+              {headerEntries.map(({ header, stableKey }, i) => (
+                <TableHeaderCell
+                  key={stableKey}
+                  header={header}
+                  index={i}
+                  totalHeaders={headerEntries.length}
+                  sortColumnIndex={sortColumnIndex}
+                  sortDirection={sortDirection}
+                  onHeaderClick={handleHeaderClick}
+                />
+              ))}
             </tr>
           </thead>
           <tbody>
-            {currentData.length > 0 ? (
-              currentData.map((item, index) => renderRow(item, startIndex + index))
-            ) : (
-              <tr>
-                <td colSpan={headers.length} style={{ textAlign: 'center', padding: '56px 16px', color: '#94a3b8' }}>
-                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px', justifyContent: 'center' }}>
-                    <div style={{
-                      width: '60px',
-                      height: '60px',
-                      borderRadius: '50%',
-                      background: '#f8fafc',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      fontSize: '24px',
-                      border: '1px solid #e2e8f0'
-                    }}>
-                      <i className="fa-solid fa-folder-open" style={{ color: '#6e56f8' }}></i>
-                    </div>
-                    <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-primary, #1e293b)' }}>{emptyMessage}</span>
-                    {(searchQuery || statusFilter !== 'All') && (
-                      <button
-                        type="button"
-                        onClick={() => { setSearchQuery(''); setStatusFilter('All'); }}
-                        className="btn btn-secondary"
-                        style={{ padding: '6px 14px', fontSize: '12px', marginTop: '4px' }}
-                      >
-                        Reset Filters
-                      </button>
-                    )}
-                  </div>
-                </td>
-              </tr>
-            )}
+            {renderTableBody({
+              columnCount: headers.length,
+              currentData,
+              renderRow,
+              startIndex,
+              emptyMessage,
+              hasActiveFilters: Boolean(searchQuery || statusFilter !== 'All'),
+              onResetFilters: () => {
+                setSearchQuery('');
+                setStatusFilter('All');
+              }
+            })}
           </tbody>
         </table>
       </div>
@@ -675,15 +730,15 @@ const PaginatedTable = ({
                 &lt; Prev
               </button>
               
-              {getPageNumbers().map((pageNum, idx) => {
+              {pageTokens.map(({ id, value: pageNum }) => {
                 if (pageNum === '...') {
-                  return <span key={`dots-${idx}`} style={{ color: 'var(--text-secondary, #94a3b8)', padding: '0 4px', fontSize: '13px' }}>...</span>;
+                  return <span key={id} style={{ color: 'var(--text-secondary, #94a3b8)', padding: '0 4px', fontSize: '13px' }}>...</span>;
                 }
                 const isActive = activePage === pageNum;
                 return (
                   <button
                     type="button"
-                    key={`page-${pageNum}`}
+                    key={id}
                     onClick={(e) => {
                       e.preventDefault();
                       e.stopPropagation();

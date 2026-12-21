@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
+import { ROLES, normalizeRole } from '@xlurn/shared/roles';
 import { api, getCurrentUser } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { useLanguage } from '../context/LanguageContext';
@@ -10,13 +11,64 @@ import { getAssetUrl } from '../utils/assetUrl';
 import { formatDate } from '../utils/dateFormatter';
 import logoImg from '../assets/logo.png';
 
+const extractNotificationList = (data) => {
+  if (Array.isArray(data)) return data;
+  if (!data || typeof data !== 'object') return [];
+  if (Array.isArray(data.data)) return data.data;
+  if (Array.isArray(data.notifications)) return data.notifications;
+  if (Array.isArray(data.result)) return data.result;
+  return Object.values(data).find((val) => Array.isArray(val)) || [];
+};
+
+const normalizeNotificationItem = (item, idx) => {
+  const jsonObj = item?.json || item || {};
+  const titleVal = item.title || jsonObj.title || item.heading || jsonObj.heading || '';
+  const msgVal =
+    item.message ||
+    jsonObj.message ||
+    item.msg ||
+    jsonObj.msg ||
+    item.notificationMessage ||
+    jsonObj.notificationMessage ||
+    item.notification_message ||
+    jsonObj.notification_message ||
+    '';
+  const dateVal = item.date || jsonObj.date || item.created_at || jsonObj.created_at || '';
+  const readVal = Boolean(item.read ?? jsonObj.read ?? false);
+
+  return {
+    id: String(item.id || jsonObj.id || item.pairedItem?.item || idx),
+    title: titleVal,
+    message: msgVal,
+    date: dateVal,
+    read: readVal
+  };
+};
+
+const extractRecentlyViewedList = (response) => {
+  if (Array.isArray(response)) return response;
+  if (response?.data && Array.isArray(response.data)) return response.data;
+  return [];
+};
+
+const getFilterLabel = (filter, t) => {
+  if (filter === 'Last 7 days') return t('filter.7days', 'Last 7 days');
+  if (filter === 'last 1 month') return t('filter.1month', 'Last 1 month');
+  return t('filter.more1month', 'More than 1 month');
+};
+
+const getRoleDisplayLabel = (role, t) => {
+  const canonical = normalizeRole(role);
+  if (canonical === ROLES.SUPER_ADMIN) return t('admin.superTitle');
+  if (canonical === ROLES.ADMIN) return t('admin.title');
+  return t('nav.brand');
+};
+
 const Navigation = ({ toggleSidebar, theme, setTheme }) => {
   const { user: authUser, logout } = useAuth();
   const user = authUser || getCurrentUser();
   const navigate = useNavigate();
   const { language, setLanguage, t } = useLanguage();
-  const [searchParams, setSearchParams] = useSearchParams();
-  const headerSearch = searchParams.get('search') || '';
   const [notifications, setNotifications] = useState([]);
   const [showNotifDropdown, setShowNotifDropdown] = useState(false);
   const [showProfileDropdown, setShowProfileDropdown] = useState(false);
@@ -31,25 +83,21 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
   const paletteBtnRef = useRef(null);
   const { isPopoverOpen, setIsPopoverOpen, settings, updateSetting } = useThemeCustomizer();
 
-  const isAdminUser = Boolean(
-    user && (
-      user.role === 'admin' || 
-      user.role === 'super_admin' || 
-      user.role_id === 1 || 
-      user.role_id === 2 || 
-      user.role === 1 || 
-      user.role === 2
-    )
-  );
+  const normalizedNavRole = user ? normalizeRole(user) : null;
+  const isAdminUser = normalizedNavRole === ROLES.ADMIN || normalizedNavRole === ROLES.SUPER_ADMIN;
+
+  const fetchNavDataRef = useRef({});
+  const userRole = user?.role;
+  const hasUser = Boolean(user);
 
   useEffect(() => {
-    if (user && !isAdminUser) {
-      fetchNotifications();
-      if (user.role === 'user') {
-        fetchRecentlyViewedByFilter(activeFilter);
+    if (hasUser && !isAdminUser) {
+      fetchNavDataRef.current.fetchNotifications?.();
+      if (userRole === 'user') {
+        fetchNavDataRef.current.fetchRecentlyViewedByFilter?.(activeFilter);
       }
     }
-  }, []);
+  }, [hasUser, isAdminUser, userRole, activeFilter]);
 
   // Close dropdowns on click outside
   useEffect(() => {
@@ -72,36 +120,8 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
     if (isAdminUser) return;
     try {
       const data = await api.notifications.list();
-      let rawList = [];
-      if (Array.isArray(data)) {
-        rawList = data;
-      } else if (data && typeof data === 'object') {
-        if (Array.isArray(data.data)) {
-          rawList = data.data;
-        } else if (Array.isArray(data.notifications)) {
-          rawList = data.notifications;
-        } else if (Array.isArray(data.result)) {
-          rawList = data.result;
-        } else {
-          const arrProp = Object.values(data).find(val => Array.isArray(val));
-          if (arrProp) rawList = arrProp;
-        }
-      }
-      const normalized = rawList.map((item, idx) => {
-        const jsonObj = (item && item.json) ? item.json : (item || {});
-        const titleVal = item.title || jsonObj.title || item.heading || jsonObj.heading || '';
-        const msgVal = item.message || jsonObj.message || item.msg || jsonObj.msg || item.notificationMessage || jsonObj.notificationMessage || item.notification_message || jsonObj.notification_message || '';
-        const dateVal = item.date || jsonObj.date || item.created_at || jsonObj.created_at || '';
-        const readVal = item.read !== undefined ? Boolean(item.read) : (jsonObj.read !== undefined ? Boolean(jsonObj.read) : false);
-
-        return {
-          id: String(item.id || jsonObj.id || (item.pairedItem ? item.pairedItem.item : idx)),
-          title: titleVal,
-          message: msgVal,
-          date: dateVal,
-          read: readVal
-        };
-      }).filter(n => {
+      const rawList = extractNotificationList(data);
+      const normalized = rawList.map(normalizeNotificationItem).filter((n) => {
         if (!n) return false;
         const tStr = String(n.title || '').trim();
         const mStr = String(n.message || '').trim();
@@ -122,7 +142,7 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
         filter: filterValue 
       });
       
-      const list = Array.isArray(response) ? response : (response?.data && Array.isArray(response.data) ? response.data : []);
+      const list = extractRecentlyViewedList(response);
       
       const formatted = list.map((item, idx) => {
         const data = item?.json || item || {};
@@ -133,7 +153,7 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
             title: data.title || '',
             thumbnail: data.thumbnail || '',
           },
-          completionPercentage: parseFloat(data.completion_percentage || 0),
+          completionPercentage: Number.parseFloat(data.completion_percentage || 0),
           watchDuration: data.watch_duration || '',
           watchStatus: data.watch_status || '',
           startedAt: data.started_at || ''
@@ -147,17 +167,7 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
       setLoadingHistory(false);
     }
   };
-
-  const handleSearchChange = (e) => {
-    const val = e.target.value;
-    const newParams = new URLSearchParams(searchParams);
-    if (val) {
-      newParams.set('search', val);
-    } else {
-      newParams.delete('search');
-    }
-    setSearchParams(newParams);
-  };
+  fetchNavDataRef.current = { fetchNotifications, fetchRecentlyViewedByFilter };
 
   const handleNotificationClick = async (notif) => {
     if (notif && !notif.read && !notif.is_read) {
@@ -175,14 +185,9 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
     setShowNotifDropdown(false);
   };
 
-  const toggleTheme = () => {
-    const nextTheme = theme === 'dark' ? 'light' : 'dark';
-    setTheme(nextTheme);
-  };
-
-  const handleLogout = () => {
+  const handleLogout = async () => {
     setShowProfileDropdown(false);
-    logout();
+    await logout();
     navigate('/login', { replace: true });
   };
 
@@ -219,12 +224,17 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
         >
           ☰
         </button>
-        <div 
-          onClick={() => navigate('/')} 
-          style={{ 
+        <button
+          type="button"
+          aria-label="Go to dashboard"
+          onClick={() => navigate('/')}
+          style={{
             display: 'flex',
             alignItems: 'center',
-            cursor: 'pointer'
+            cursor: 'pointer',
+            background: 'transparent',
+            border: 'none',
+            padding: 0
           }}
         >
           <img 
@@ -246,7 +256,7 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
               imageRendering: '-webkit-optimize-contrast' 
             }} 
           />
-        </div>
+        </button>
       </div>
 
       <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexShrink: 0 }}>
@@ -260,7 +270,7 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
                 const newShow = !showRecentlyViewed;
                 setShowRecentlyViewed(newShow);
                 if (newShow) {
-                  fetchRecentlyViewedByFilter(activeFilter);
+                  void fetchRecentlyViewedByFilter(activeFilter);
                 }
               }}
               style={{
@@ -303,7 +313,7 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
                       key={filter}
                       onClick={() => {
                         setActiveFilter(filter);
-                        fetchRecentlyViewedByFilter(filter);
+                        void fetchRecentlyViewedByFilter(filter);
                       }}
                       style={{
                         flex: 1,
@@ -320,93 +330,105 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
                         whiteSpace: 'nowrap'
                       }}
                     >
-                      {filter === 'Last 7 days' ? t('filter.7days', 'Last 7 days') :
-                       filter === 'last 1 month' ? t('filter.1month', 'Last 1 month') :
-                       t('filter.more1month', 'More than 1 month')}
+                      {getFilterLabel(filter, t)}
                     </button>
                   ))}
                 </div>
 
-                {loadingHistory ? (
-                  <div style={{ color: 'var(--text-secondary)', fontSize: '13px', padding: '24px 0', textAlign: 'center' }}>
-                    <div style={{ 
-                      display: 'inline-block', 
-                      width: '18px', 
-                      height: '18px', 
-                      border: '2px solid var(--accent-primary)', 
-                      borderTopColor: 'transparent', 
-                      borderRadius: '50%', 
-                      animation: 'spin 0.8s linear infinite',
-                      marginBottom: '6px'
-                    }} />
-                    <div>Loading...</div>
-                  </div>
-                ) : recentlyViewed.length === 0 ? (
-                  <div style={{ color: 'var(--text-secondary)', fontSize: '13px', padding: '12px 0', textAlign: 'center' }}>
-                    {t('user.noVideosWatched')}
-                  </div>
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '250px', overflowY: 'auto' }}>
-                    {recentlyViewed.map(item => {
-                      const video = item.video;
-                      if (!video) return null;
-                      return (
-                        <div 
-                          key={item.id} 
-                          onClick={() => {
-                            navigate(`/watch/${video.id}`);
-                            setShowRecentlyViewed(false);
-                          }}
-                          style={{
-                            display: 'flex',
-                            gap: '10px',
-                            cursor: 'pointer',
-                            padding: '6px',
-                            borderRadius: '6px',
-                            transition: 'background 0.2s'
-                          }}
-                          className="recently-viewed-item"
-                          onMouseEnter={e => e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.05)'}
-                          onMouseLeave={e => e.currentTarget.style.backgroundColor = 'transparent'}
-                        >
-                          <img 
-                            src={getAssetUrl(video.thumbnail, 'https://placehold.co/180x101?text=No+Thumbnail')} 
-                            alt={video.title} 
-                            width={70}
-                            height={40}
-                            loading="lazy"
-                            decoding="async"
-                            style={{ width: '70px', height: '40px', objectFit: 'cover', borderRadius: '4px', aspectRatio: '16 / 9' }}
-                          />
-                          <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0, gap: '2px' }}>
-                            <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                              {video.title}
-                            </div>
-                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', fontSize: '11px', color: 'var(--text-secondary)' }}>
-                              <span style={{ 
-                                color: item.watchStatus === 'Completed' ? '#10b981' : 'var(--accent-primary)', 
-                                fontWeight: 600 
-                              }}>
-                                {item.watchStatus || 'Watched'} ({item.completionPercentage}%)
-                              </span>
-                              {item.watchDuration && (
-                                <>
-                                  <span>•</span>
-                                  <span>{item.watchDuration}</span>
-                                </>
+                {(() => {
+                  if (loadingHistory) {
+                    return (
+                      <div style={{ color: 'var(--text-secondary)', fontSize: '13px', padding: '24px 0', textAlign: 'center' }}>
+                        <div style={{ 
+                          display: 'inline-block', 
+                          width: '18px', 
+                          height: '18px', 
+                          border: '2px solid var(--accent-primary)', 
+                          borderTopColor: 'transparent', 
+                          borderRadius: '50%', 
+                          animation: 'spin 0.8s linear infinite',
+                          marginBottom: '6px'
+                        }} />
+                        <div>Loading...</div>
+                      </div>
+                    );
+                  }
+                  if (recentlyViewed.length === 0) {
+                    return (
+                      <div style={{ color: 'var(--text-secondary)', fontSize: '13px', padding: '12px 0', textAlign: 'center' }}>
+                        {t('user.noVideosWatched')}
+                      </div>
+                    );
+                  }
+                  return (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '250px', overflowY: 'auto' }}>
+                      {recentlyViewed.map((item) => {
+                        const video = item.video;
+                        if (!video) return null;
+                        return (
+                          <button
+                            type="button"
+                            key={item.id}
+                            onClick={() => {
+                              navigate(`/watch/${video.id}`);
+                              setShowRecentlyViewed(false);
+                            }}
+                            style={{
+                              width: '100%',
+                              background: 'transparent',
+                              border: 'none',
+                              textAlign: 'left',
+                              color: 'inherit',
+                              display: 'flex',
+                              gap: '10px',
+                              cursor: 'pointer',
+                              padding: '6px',
+                              borderRadius: '6px',
+                              transition: 'background 0.2s'
+                            }}
+                            className="recently-viewed-item"
+                            onMouseEnter={e => e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.05)'}
+                            onMouseLeave={e => e.currentTarget.style.backgroundColor = 'transparent'}
+                          >
+                            <img 
+                              src={getAssetUrl(video.thumbnail, 'https://placehold.co/180x101?text=No+Thumbnail')} 
+                              alt={video.title} 
+                              width={70}
+                              height={40}
+                              loading="lazy"
+                              decoding="async"
+                              style={{ width: '70px', height: '40px', objectFit: 'cover', borderRadius: '4px', aspectRatio: '16 / 9' }}
+                            />
+                            <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0, gap: '2px' }}>
+                              <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                {video.title}
+                              </div>
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', fontSize: '11px', color: 'var(--text-secondary)' }}>
+                                <span style={{ 
+                                  color: item.watchStatus === 'Completed' ? '#10b981' : 'var(--accent-primary)', 
+                                  fontWeight: 600 
+                                }}>
+                                  {item.watchStatus || 'Watched'} ({item.completionPercentage}%)
+                                </span>
+                                {item.watchDuration && (
+                                  <>
+                                    <span>•</span>
+                                    <span>{item.watchDuration}</span>
+                                  </>
+                                )}
+                              </div>
+                              {item.startedAt && (
+                                <span style={{ display: 'block', fontSize: '10px', color: 'var(--text-secondary)', opacity: 0.8 }}>
+                                  📅 {item.startedAt}
+                                </span>
                               )}
                             </div>
-                            {item.startedAt && (
-                              <div style={{ fontSize: '10px', color: 'var(--text-secondary)', opacity: 0.8 }}>
-                                📅 {item.startedAt}
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
               </div>
             )}
           </div>
@@ -499,18 +521,20 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
         {/* Notifications (Users & Authors) */}
         {user && !isAdminUser && (
           <div ref={notifRef} style={{ position: 'relative' }} className="nav-notifications">
-            <div 
+            <button
+              type="button"
+              aria-label="Notifications"
               onClick={() => {
                 const nextShow = !showNotifDropdown;
                 setShowNotifDropdown(nextShow);
-                fetchNotifications();
-              }} 
-              className="notification-bell" 
-              style={{ cursor: 'pointer' }}
+                void fetchNotifications();
+              }}
+              className="notification-bell"
+              style={{ cursor: 'pointer', background: 'transparent', border: 'none', padding: 0 }}
             >
               <span style={{ fontSize: '20px' }}>🔔</span>
               {unreadCount > 0 && <span className="bell-badge">{unreadCount}</span>}
-            </div>
+            </button>
 
             {showNotifDropdown && (
               <div className="notification-dropdown glass-card">
@@ -523,15 +547,17 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
                   </div>
                 ) : (
                   notifications.map((n, idx) => (
-                    <div 
-                      key={n?.id || n?.notification_id || idx} 
-                      onClick={() => handleNotificationClick(n)}
+                    <button
+                      type="button"
+                      key={n?.id || n?.notification_id || idx}
+                      onClick={() => { void handleNotificationClick(n); }}
                       className={`notification-item ${n?.read || n?.is_read ? '' : 'unread'}`}
+                      style={{ width: '100%', background: 'transparent', border: 'none', textAlign: 'left', color: 'inherit' }}
                     >
                       <div className="notification-title">{n?.title || n?.heading || 'Notification'}</div>
                       <div className="notification-msg">{n?.message || n?.msg || n?.notificationMessage || n?.notification_message || ''}</div>
                       <div className="notification-date">{formatDate(n?.date || n?.created_at)}</div>
-                    </div>
+                    </button>
                   ))
                 )}
               </div>
@@ -541,9 +567,20 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
 
         {/* User Profile */}
         <div ref={profileRef} style={{ position: 'relative' }} className="nav-profile-avatar">
-          <div 
-            onClick={() => setShowProfileDropdown(!showProfileDropdown)} 
-            style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer' }}
+          <button
+            type="button"
+            aria-label="Open profile menu"
+            onClick={() => setShowProfileDropdown(!showProfileDropdown)}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '10px',
+              cursor: 'pointer',
+              background: 'transparent',
+              border: 'none',
+              padding: 0,
+              color: 'inherit'
+            }}
           >
             <div style={{
               width: '36px',
@@ -574,7 +611,7 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
             <span style={{ fontSize: '14px', fontWeight: 600, display: 'none' }} className="desktop-username">
               {user.name || user.email}
             </span>
-          </div>
+          </button>
 
           {showProfileDropdown && (
             <div style={{
@@ -586,24 +623,26 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
               padding: '8px 0'
             }} className="glass-card">
               <div style={{ padding: '8px 16px', fontSize: '12px', color: 'var(--text-secondary)', borderBottom: '1px solid var(--border-color)', marginBottom: '8px' }}>
-                {t('nav.role')}: {user.role === 'super_admin' ? t('admin.superTitle') : user.role === 'admin' ? t('admin.title') : t('nav.brand')}
+                {t('nav.role')}: {getRoleDisplayLabel(user.role, t)}
               </div>
-              <div 
-                onClick={() => { navigate('/profile'); setShowProfileDropdown(false); }} 
-                style={{ padding: '8px 16px', cursor: 'pointer', fontSize: '14px' }}
-                onMouseEnter={e => e.target.style.backgroundColor = 'rgba(255,255,255,0.05)'}
-                onMouseLeave={e => e.target.style.backgroundColor = 'transparent'}
+              <button
+                type="button"
+                onClick={() => { navigate('/profile'); setShowProfileDropdown(false); }}
+                style={{ width: '100%', background: 'transparent', border: 'none', textAlign: 'left', color: 'inherit', padding: '8px 16px', cursor: 'pointer', fontSize: '14px' }}
+                onMouseEnter={e => e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.05)'}
+                onMouseLeave={e => e.currentTarget.style.backgroundColor = 'transparent'}
               >
                 {t('nav.profile')}
-              </div>
-              <div 
-                onClick={handleLogout} 
-                style={{ padding: '8px 16px', cursor: 'pointer', fontSize: '14px', color: 'var(--accent-primary)', fontWeight: 600 }}
-                onMouseEnter={e => e.target.style.backgroundColor = 'rgba(255,255,255,0.05)'}
-                onMouseLeave={e => e.target.style.backgroundColor = 'transparent'}
+              </button>
+              <button
+                type="button"
+                onClick={handleLogout}
+                style={{ width: '100%', background: 'transparent', border: 'none', textAlign: 'left', padding: '8px 16px', cursor: 'pointer', fontSize: '14px', color: 'var(--accent-primary)', fontWeight: 600 }}
+                onMouseEnter={e => e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.05)'}
+                onMouseLeave={e => e.currentTarget.style.backgroundColor = 'transparent'}
               >
                 {t('nav.logout')}
-              </div>
+              </button>
             </div>
           )}
         </div>

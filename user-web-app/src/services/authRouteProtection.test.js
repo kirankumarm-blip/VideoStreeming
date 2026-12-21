@@ -1,4 +1,24 @@
-import { clearTokens, isTokenExpired, parseJwtPayload, getCurrentUser, setCurrentUser, isValidToken, api } from './api';
+import {
+  clearTokens,
+  isTokenExpired,
+  parseJwtPayload,
+  getCurrentUser,
+  api,
+  performServerLogout,
+  SESSION_TTL_MS,
+  MAX_SESSION_TTL_MS,
+  LOGOUT_TIMEOUT_MS,
+  parseExpiryTimestamp,
+  parseActivityTimestamp
+} from './api';
+import { toast } from '../context/ToastContext';
+
+const createTestJwt = (payloadObj) => {
+  const header = btoa(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const payload = btoa(JSON.stringify(payloadObj));
+  const sig = 'mockSignature';
+  return `${header}.${payload}.${sig}`;
+};
 
 describe('Auth and Route Protection Security Utilities', () => {
   beforeEach(() => {
@@ -54,14 +74,6 @@ describe('Auth and Route Protection Security Utilities', () => {
   });
 
   describe('2. JWT Expiry and Token Validation', () => {
-    // Helper to generate a test JWT string
-    const createTestJwt = (payloadObj) => {
-      const header = btoa(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
-      const payload = btoa(JSON.stringify(payloadObj));
-      const sig = 'mockSignature';
-      return `${header}.${payload}.${sig}`;
-    };
-
     test('isTokenExpired returns true for null, empty or undefined tokens', () => {
       expect(isTokenExpired(null)).toBe(true);
       expect(isTokenExpired(undefined)).toBe(true);
@@ -95,13 +107,6 @@ describe('Auth and Route Protection Security Utilities', () => {
   });
 
   describe('3. Protected Route Security & getCurrentUser', () => {
-    const createTestJwt = (payloadObj) => {
-      const header = btoa(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
-      const payload = btoa(JSON.stringify(payloadObj));
-      const sig = 'mockSignature';
-      return `${header}.${payload}.${sig}`;
-    };
-
     test('getCurrentUser returns null when token is expired even if user object exists', () => {
       const pastExp = Math.floor(Date.now() / 1000) - 60;
       const expiredToken = createTestJwt({ id: 'u1', exp: pastExp });
@@ -129,9 +134,97 @@ describe('Auth and Route Protection Security Utilities', () => {
     });
   });
 
-  describe('4. api.auth.me method exists', () => {
+  describe('4. api.auth.me and SESSION_TTL_MS configuration', () => {
     test('api.auth.me is defined as a function for session verification on app load', () => {
       expect(typeof api.auth.me).toBe('function');
+    });
+
+    test('SESSION_TTL_MS exports 1 hour in milliseconds', () => {
+      expect(SESSION_TTL_MS).toBe(60 * 60 * 1000);
+    });
+
+    test('parseExpiryTimestamp and parseActivityTimestamp reject non-finite/negative values and clamp extreme values', () => {
+      const now = 1_750_000_000_000;
+      expect(parseExpiryTimestamp('Infinity', { now })).toBeNull();
+      expect(parseExpiryTimestamp('NaN', { now })).toBeNull();
+      expect(parseExpiryTimestamp('-500', { now })).toBeNull();
+      expect(parseExpiryTimestamp('', { now })).toBeNull();
+      expect(parseExpiryTimestamp(now + 10 * MAX_SESSION_TTL_MS, { now })).toBe(now + MAX_SESSION_TTL_MS);
+
+      expect(parseActivityTimestamp('Infinity', { now })).toBeNull();
+      expect(parseActivityTimestamp('-1', { now })).toBeNull();
+      expect(parseActivityTimestamp('1234abc', { now })).toBeNull();
+      expect(parseActivityTimestamp(now + 500_000, { now })).toBe(now);
+    });
+
+    test('isTokenExpired clock-skew fallback fails closed on tampered non-finite lastUserActivity', () => {
+      const nowSec = Math.floor(Date.now() / 1000);
+      // Token with > 2h clock skew triggers local lastUserActivity fallback
+      const skewedToken = createTestJwt({ id: 'u1', iat: nowSec - 7200, exp: nowSec + 7200 });
+      localStorage.setItem('lastUserActivity', 'Infinity');
+      expect(isTokenExpired(skewedToken)).toBe(true);
+    });
+
+    test('performServerLogout awaits backend logout before clearTokens and surfaces failure on error or timeout', async () => {
+      expect(LOGOUT_TIMEOUT_MS).toBe(5000);
+      localStorage.setItem('accessToken', 'learner-access-token');
+      const prevWebhook = process.env.REACT_APP_WEBHOOK_BASE_URL;
+      process.env.REACT_APP_WEBHOOK_BASE_URL = 'http://localhost:5000';
+      const originalFetch = global.fetch;
+      const toastErrorSpy = jest.spyOn(toast, 'error').mockImplementation(() => {});
+
+      try {
+        let resolveFetch;
+        global.fetch = jest.fn().mockImplementation(
+          () => new Promise((resolve) => {
+            resolveFetch = resolve;
+          })
+        );
+
+        const logoutPromise = performServerLogout();
+        expect(localStorage.getItem('accessToken')).toBe('learner-access-token');
+        expect(global.fetch).toHaveBeenCalledWith(
+          expect.stringContaining('/auth/logout'),
+          expect.objectContaining({
+            method: 'POST',
+            credentials: 'include'
+          })
+        );
+
+        resolveFetch({ ok: true });
+        const okRes = await logoutPromise;
+        expect(okRes.success).toBe(true);
+        expect(localStorage.getItem('accessToken')).toBeNull();
+        expect(toastErrorSpy).not.toHaveBeenCalled();
+
+        localStorage.setItem('accessToken', 'learner-access-token-2');
+        global.fetch = jest.fn().mockImplementation(() => new Promise(() => {}));
+        const failRes = await performServerLogout({ timeoutMs: 25 });
+        expect(failRes.success).toBe(false);
+        expect(toastErrorSpy).toHaveBeenCalled();
+        expect(localStorage.getItem('accessToken')).toBeNull();
+      } finally {
+        toastErrorSpy.mockRestore();
+        global.fetch = originalFetch;
+        if (prevWebhook !== undefined) process.env.REACT_APP_WEBHOOK_BASE_URL = prevWebhook;
+        else delete process.env.REACT_APP_WEBHOOK_BASE_URL;
+      }
+    });
+
+    test('getCurrentUser rejects any admin role variants via shared @xlurn/shared/roles map', () => {
+      const futureExp = Math.floor(Date.now() / 1000) + 3600;
+      localStorage.setItem('accessToken', createTestJwt({ id: 'a1', exp: futureExp }));
+
+      ['admin', 'ADMIN', 'client_admin', 'super_admin', 'Author Admin'].forEach((role) => {
+        localStorage.setItem('learner_user', JSON.stringify({ id: 'a1', role }));
+        expect(getCurrentUser()).toBeNull();
+      });
+
+      localStorage.setItem('learner_user', JSON.stringify({ id: 'a2', role_id: 2 }));
+      expect(getCurrentUser()).toBeNull();
+
+      localStorage.setItem('learner_user', JSON.stringify({ id: 'u2', role: 'end_user' }));
+      expect(getCurrentUser()).toEqual({ id: 'u2', role: 'end_user' });
     });
   });
 });

@@ -1,5 +1,16 @@
 import React, { useState } from 'react';
 
+const buildChartItems = (data = [], prefix = 'chart-item') => {
+  const seenCounts = new Map();
+  return data.map((item) => {
+    const baseKey = String(item?.id ?? item?.name ?? item?.label ?? prefix);
+    const occurrence = seenCounts.get(baseKey) || 0;
+    seenCounts.set(baseKey, occurrence + 1);
+    const stableKey = occurrence === 0 ? `${prefix}-${baseKey}` : `${prefix}-${baseKey}-${occurrence}`;
+    return { item, stableKey };
+  });
+};
+
 // Floating Tooltip Component
 const Tooltip = ({ item, x, y }) => {
   if (!item) return null;
@@ -57,11 +68,13 @@ export const BarChart = ({ data = [] }) => {
     setActiveItem(item);
   };
 
+  const chartItems = buildChartItems(data, 'bar');
+
   return (
     <div style={{ width: '100%', position: 'relative' }}>
       <Tooltip item={activeItem} x={tooltipPos.x} y={tooltipPos.y} />
       <div style={{ width: '100%', overflowX: 'auto' }}>
-        <svg viewBox={`0 0 ${totalWidth} 200`} style={{ width: '100%', height: '220px' }}>
+        <svg role="img" aria-label="Bar chart" viewBox={`0 0 ${totalWidth} 200`} style={{ width: '100%', height: '220px' }}>
           <defs>
             <linearGradient id="barGrad" x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="var(--accent-secondary)" />
@@ -86,14 +99,14 @@ export const BarChart = ({ data = [] }) => {
           <line x1={paddingLeft} y1={chartHeight / 2} x2={totalWidth} y2={chartHeight / 2} stroke="var(--border-color)" strokeWidth="1" strokeDasharray="3 3" opacity="0.3" />
           <line x1={paddingLeft} y1="20" x2={totalWidth} y2="20" stroke="var(--border-color)" strokeWidth="1" strokeDasharray="3 3" opacity="0.3" />
 
-          {data.map((item, index) => {
+          {chartItems.map(({ item, stableKey }, index) => {
             const x = paddingLeft + index * (barWidth + gap) + 12;
             const h = (item.count / maxVal) * (chartHeight - 30);
             const y = chartHeight - h;
             const isHovered = activeItem === item;
 
             return (
-              <g key={index} style={{ cursor: 'pointer' }}>
+              <g key={stableKey} style={{ cursor: 'pointer' }}>
                 {/* Bar Background Hover Area */}
                 <rect
                   x={x - 6}
@@ -175,10 +188,10 @@ export const LineChart = ({ data = [] }) => {
   const chartHeight = height - padding * 2;
 
   // Calculate points coordinates
-  const points = data.map((item, index) => {
+  const points = buildChartItems(data, 'line').map(({ item, stableKey }, index) => {
     const x = padding + (index / Math.max(1, data.length - 1)) * chartWidth;
     const y = padding + chartHeight - (item.count / maxVal) * chartHeight;
-    return { x, y, ...item };
+    return { x, y, stableKey, ...item };
   });
 
   // Generate cubic bezier curve path for smooth rendering
@@ -201,7 +214,7 @@ export const LineChart = ({ data = [] }) => {
 
   const pathD = getBezierPath(points);
   const areaD = points.length > 0
-    ? `${pathD} L ${points[points.length - 1].x} ${height - padding} L ${points[0].x} ${height - padding} Z`
+    ? `${pathD} L ${points.at(-1).x} ${height - padding} L ${points[0].x} ${height - padding} Z`
     : '';
 
   const handleMouseMove = (e, p) => {
@@ -216,7 +229,7 @@ export const LineChart = ({ data = [] }) => {
   return (
     <div style={{ width: '100%', position: 'relative' }}>
       <Tooltip item={activeItem} x={tooltipPos.x} y={tooltipPos.y} />
-      <svg viewBox={`0 0 ${width} ${height}`} style={{ width: '100%', height: '220px', overflow: 'visible' }}>
+      <svg role="img" aria-label="Line chart" viewBox={`0 0 ${width} ${height}`} style={{ width: '100%', height: '220px', overflow: 'visible' }}>
         <defs>
           <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stopColor="var(--accent-primary)" stopOpacity="0.4" />
@@ -267,10 +280,10 @@ export const LineChart = ({ data = [] }) => {
         )}
 
         {/* Data Points */}
-        {points.map((p, index) => {
+        {points.map((p) => {
           const isHovered = activeItem === p;
           return (
-            <g key={index}>
+            <g key={p.stableKey}>
               {/* Point hover detector */}
               <circle
                 cx={p.x}
@@ -333,6 +346,8 @@ export const DonutChart = ({ data = [] }) => {
 
   let accumulatedAngle = 0;
 
+  const donutItems = buildChartItems(data, 'donut');
+
   const handleMouseMove = (e, item) => {
     const svgEl = e.currentTarget.closest('svg').getBoundingClientRect();
     setTooltipPos({
@@ -346,8 +361,8 @@ export const DonutChart = ({ data = [] }) => {
     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '32px', flexWrap: 'wrap', position: 'relative' }}>
       <Tooltip item={activeItem} x={tooltipPos.x} y={tooltipPos.y} />
       
-      <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
-        {data.map((item, index) => {
+      <svg role="img" aria-label="Donut chart" width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
+        {donutItems.map(({ item, stableKey }, index) => {
           const percentage = item.count / total;
           const strokeLength = percentage * circumference;
           const strokeOffset = circumference - strokeLength + accumulatedAngle;
@@ -358,7 +373,7 @@ export const DonutChart = ({ data = [] }) => {
 
           return (
             <circle
-              key={index}
+              key={`segment-${stableKey}`}
               cx={center}
               cy={center}
               r={radius}
@@ -392,14 +407,14 @@ export const DonutChart = ({ data = [] }) => {
       </svg>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-        {data.map((item, index) => {
+        {donutItems.map(({ item, stableKey }, index) => {
           const color = colors[index % colors.length];
           const pct = Math.round((item.count / total) * 100);
           const isHovered = activeItem === item;
 
           return (
             <div 
-              key={index} 
+              key={`legend-${stableKey}`} 
               style={{ 
                 display: 'flex', 
                 alignItems: 'center', 

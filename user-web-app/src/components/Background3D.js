@@ -1,5 +1,110 @@
 import React, { useEffect, useRef } from 'react';
 
+const createWaveGridPoints = (rows, cols, spacing) => {
+  const points = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      points.push({
+        x: (c - cols / 2) * spacing,
+        y: 0,
+        z: (r - rows / 2) * spacing,
+        origX: (c - cols / 2) * spacing,
+        origZ: (r - rows / 2) * spacing
+      });
+    }
+  }
+  return points;
+};
+
+const projectWavePoint = (p, frame) => {
+  const { time, cosX, sinX, cosY, sinY, focalLength, centerX, centerY } = frame;
+  const distance = Math.hypot(p.origX, p.origZ);
+  const y = Math.sin(distance * 0.012 - time * 2) * 45 + Math.cos(p.origX * 0.005 + time) * 20;
+
+  const x1 = p.origX * cosY - p.origZ * sinY;
+  const z1 = p.origX * sinY + p.origZ * cosY;
+
+  const y2 = y * cosX - z1 * sinX;
+  const z2 = y * sinX + z1 * cosX;
+
+  const cameraZ = z2 + 600;
+  if (cameraZ <= 0) return null;
+
+  const scale = focalLength / cameraZ;
+  return {
+    x: x1 * scale + centerX,
+    y: y2 * scale + centerY,
+    z: cameraZ,
+    opacity: Math.min(1, Math.max(0, 1 - cameraZ / 1100))
+  };
+};
+
+const getEdgeColor = (alpha, isLight, isVertical) => {
+  if (isVertical) {
+    return isLight ? `rgba(25, 75, 210, ${alpha * 1.5})` : `rgba(37, 99, 235, ${alpha * 3.5})`;
+  }
+  return isLight ? `rgba(90, 40, 200, ${alpha * 1.5})` : `rgba(147, 51, 234, ${alpha * 3.5})`;
+};
+
+const drawNodeDot = (ctx, point, isLight) => {
+  const alpha = point.opacity * 0.65;
+  ctx.fillStyle = isLight ? `rgba(219, 39, 119, ${alpha * 1.8})` : `rgba(236, 72, 153, ${alpha * 2.8})`;
+  ctx.beginPath();
+  ctx.arc(point.x, point.y, 2.2 * point.opacity, 0, Math.PI * 2);
+  ctx.fill();
+};
+
+const drawNeighborEdge = (ctx, p1, pNeighbor, isLight, isVertical) => {
+  if (!pNeighbor) return;
+  const alpha = ((p1.opacity + pNeighbor.opacity) / 2) * 0.45;
+  ctx.strokeStyle = getEdgeColor(alpha, isLight, isVertical);
+  ctx.beginPath();
+  ctx.moveTo(p1.x, p1.y);
+  ctx.lineTo(pNeighbor.x, pNeighbor.y);
+  ctx.stroke();
+};
+
+const drawGridCell = (ctx, projected, r, c, rows, cols, isLight) => {
+  const idx = r * cols + c;
+  const p1 = projected[idx];
+  if (!p1) return;
+
+  if (c < cols - 1) {
+    drawNeighborEdge(ctx, p1, projected[idx + 1], isLight, false);
+  }
+  if (r < rows - 1) {
+    drawNeighborEdge(ctx, p1, projected[idx + cols], isLight, true);
+  }
+  if (r % 2 === 0 && c % 2 === 0) {
+    drawNodeDot(ctx, p1, isLight);
+  }
+};
+
+const drawGridMesh = (ctx, projected, rows, cols, isLight) => {
+  ctx.lineWidth = isLight ? 1.6 : 1.8;
+
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      drawGridCell(ctx, projected, r, c, rows, cols, isLight);
+    }
+  }
+};
+
+const drawBackgroundGlow = (ctx, centerX, centerY, width, height, isLight) => {
+  const grad = ctx.createRadialGradient(centerX, centerY - 50, 50, centerX, centerY, width * 0.4);
+  if (isLight) {
+    grad.addColorStop(0, 'rgba(37, 99, 235, 0.08)');
+    grad.addColorStop(0.5, 'rgba(124, 58, 237, 0.04)');
+    grad.addColorStop(1, 'rgba(248, 250, 252, 0)');
+  } else {
+    grad.addColorStop(0, 'rgba(139, 92, 246, 0.35)');
+    grad.addColorStop(0.5, 'rgba(229, 9, 20, 0.18)');
+    grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  }
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, width, height);
+};
+
 const Background3D = () => {
   const canvasRef = useRef(null);
   const mouseRef = useRef({ x: 0, y: 0, targetX: 0, targetY: 0 });
@@ -14,30 +119,15 @@ const Background3D = () => {
     let width = (canvas.width = window.innerWidth);
     let height = (canvas.height = window.innerHeight);
 
-    // Grid details for the 3D wave
     const rows = 28;
     const cols = 28;
-    const spacing = 40; // Spacing in 3D space
-    const points = [];
+    const spacing = 40;
+    const points = createWaveGridPoints(rows, cols, spacing);
 
-    // Camera values
     const focalLength = 350;
-    let rotationX = 0.6; // Tilt
-    let rotationY = 0.5; // Turn
+    const rotationX = 0.6;
+    const rotationY = 0.5;
     let time = 0;
-
-    // Generate 3D grid points centered around origin
-    for (let r = 0; r < rows; r++) {
-      for (let c = 0; c < cols; c++) {
-        points.push({
-          x: (c - cols / 2) * spacing,
-          y: 0, // calculated dynamically in loop
-          z: (r - rows / 2) * spacing,
-          origX: (c - cols / 2) * spacing,
-          origZ: (r - rows / 2) * spacing
-        });
-      }
-    }
 
     const handleResize = () => {
       if (!canvas) return;
@@ -46,7 +136,6 @@ const Background3D = () => {
     };
 
     const handleMouseMove = (e) => {
-      // Normalize mouse coordinates to [-0.5, 0.5]
       mouseRef.current.targetX = (e.clientX / window.innerWidth) - 0.5;
       mouseRef.current.targetY = (e.clientY / window.innerHeight) - 0.5;
     };
@@ -54,16 +143,13 @@ const Background3D = () => {
     window.addEventListener('resize', handleResize);
     window.addEventListener('mousemove', handleMouseMove);
 
-    // Render loop
     const render = () => {
       time += 0.015;
-      
-      // Interpolate mouse coordinates for smooth lag effect
+
       const mouse = mouseRef.current;
       mouse.x += (mouse.targetX - mouse.x) * 0.05;
       mouse.y += (mouse.targetY - mouse.y) * 0.05;
 
-      // Adjust camera rotation based on mouse coordinates
       const camRotX = rotationX + mouse.y * 0.4;
       const camRotY = rotationY + mouse.x * 0.5;
 
@@ -71,109 +157,20 @@ const Background3D = () => {
       ctx.fillStyle = isLight ? '#f8fafc' : '#000000';
       ctx.fillRect(0, 0, width, height);
 
-      // Pre-calculate sin/cos values for rotation matrix
-      const cosX = Math.cos(camRotX);
-      const sinX = Math.sin(camRotX);
-      const cosY = Math.cos(camRotY);
-      const sinY = Math.sin(camRotY);
+      const frame = {
+        time,
+        cosX: Math.cos(camRotX),
+        sinX: Math.sin(camRotX),
+        cosY: Math.cos(camRotY),
+        sinY: Math.sin(camRotY),
+        focalLength,
+        centerX: width / 2,
+        centerY: height / 2 + 50
+      };
 
-      const centerX = width / 2;
-      const centerY = height / 2 + 50;
-
-      // Update heights (3D sine wave) & project points
-      const projected = points.map((p) => {
-        // Double sine wave propagation
-        const distance = Math.sqrt(p.origX * p.origX + p.origZ * p.origZ);
-        const y = Math.sin(distance * 0.012 - time * 2) * 45 + Math.cos(p.origX * 0.005 + time) * 20;
-
-        // Rotate Y-axis
-        let x1 = p.origX * cosY - p.origZ * sinY;
-        let z1 = p.origX * sinY + p.origZ * cosY;
-
-        // Rotate X-axis
-        let y2 = y * cosX - z1 * sinX;
-        let z2 = y * sinX + z1 * cosX;
-
-        // Push camera back in Z space
-        const cameraZ = z2 + 600;
-
-        if (cameraZ <= 0) return null;
-
-        // Perspective Projection
-        const scale = focalLength / cameraZ;
-        return {
-          x: x1 * scale + centerX,
-          y: y2 * scale + centerY,
-          z: cameraZ,
-          opacity: Math.min(1, Math.max(0, 1 - cameraZ / 1100)) // Fade into distance
-        };
-      });
-
-      // Draw Grid lines (made darker and thicker for high visibility)
-      ctx.lineWidth = isLight ? 1.6 : 1.8;
-      
-      for (let r = 0; r < rows; r++) {
-        for (let c = 0; c < cols; c++) {
-          const idx = r * cols + c;
-          const p1 = projected[idx];
-          if (!p1) continue;
-
-          // Connect to right neighbor
-          if (c < cols - 1) {
-            const p2 = projected[idx + 1];
-            if (p2) {
-              const alpha = ((p1.opacity + p2.opacity) / 2) * 0.45;
-              ctx.strokeStyle = isLight 
-                ? `rgba(90, 40, 200, ${alpha * 1.5})` 
-                : `rgba(147, 51, 234, ${alpha * 3.5})`; // Rich Violet in light, Purple in dark
-              ctx.beginPath();
-              ctx.moveTo(p1.x, p1.y);
-              ctx.lineTo(p2.x, p2.y);
-              ctx.stroke();
-            }
-          }
-
-          // Connect to bottom neighbor
-          if (r < rows - 1) {
-            const p3 = projected[idx + cols];
-            if (p3) {
-              const alpha = ((p1.opacity + p3.opacity) / 2) * 0.45;
-              ctx.strokeStyle = isLight 
-                ? `rgba(25, 75, 210, ${alpha * 1.5})` 
-                : `rgba(37, 99, 235, ${alpha * 3.5})`; // Royal Blue in light, Sky Blue in dark
-              ctx.beginPath();
-              ctx.moveTo(p1.x, p1.y);
-              ctx.lineTo(p3.x, p3.y);
-              ctx.stroke();
-            }
-          }
-
-          // Draw grid intersection node dots
-          if (r % 2 === 0 && c % 2 === 0) {
-            const alpha = p1.opacity * 0.65;
-            ctx.fillStyle = isLight 
-              ? `rgba(219, 39, 119, ${alpha * 1.8})` 
-              : `rgba(236, 72, 153, ${alpha * 2.8})`; // Pink
-            ctx.beginPath();
-            ctx.arc(p1.x, p1.y, 2.2 * p1.opacity, 0, Math.PI * 2);
-            ctx.fill();
-          }
-        }
-      }
-
-      // Add a soft center glow blob in the background
-      const grad = ctx.createRadialGradient(centerX, centerY - 50, 50, centerX, centerY, width * 0.4);
-      if (isLight) {
-        grad.addColorStop(0, 'rgba(37, 99, 235, 0.08)');
-        grad.addColorStop(0.5, 'rgba(124, 58, 237, 0.04)');
-        grad.addColorStop(1, 'rgba(248, 250, 252, 0)');
-      } else {
-        grad.addColorStop(0, 'rgba(139, 92, 246, 0.35)');
-        grad.addColorStop(0.5, 'rgba(229, 9, 20, 0.18)');
-        grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      }
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, width, height);
+      const projected = points.map((p) => projectWavePoint(p, frame));
+      drawGridMesh(ctx, projected, rows, cols, isLight);
+      drawBackgroundGlow(ctx, frame.centerX, frame.centerY, width, height, isLight);
 
       animationFrameId = requestAnimationFrame(render);
     };

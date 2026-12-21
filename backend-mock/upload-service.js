@@ -8,14 +8,59 @@ const Minio = require('minio');
 const axios = require('axios');
 const crypto = require('crypto');
 
+const { execFile, execFileSync } = require('child_process');
+const {
+  resolveSafePath,
+  sanitizeIdentifier,
+  parseByteRange,
+  isTrustedOrigin,
+  createCorsOptions,
+  securityHeadersMiddleware,
+  createRateLimiter
+} = require('./securityUtils');
+
 const app = express();
 const PORT = process.env.PORT || 5050;
+app.disable('x-powered-by');
+app.use(securityHeadersMiddleware);
 
-app.use(cors({
-  origin: (origin, callback) => {
-    callback(null, true);
-  },
-  credentials: true,
+const uploadRateLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 180, keyPrefix: 'upload' });
+
+function safeDestroyStream(stream, context = 'stream') {
+  if (!stream || typeof stream.destroy !== 'function') return;
+  try {
+    stream.destroy();
+  } catch (err) {
+    console.warn(`[Upload Service] Failed to destroy ${context}:`, err.message);
+  }
+}
+
+function safeUnlink(targetPath) {
+  if (!targetPath) return;
+  try {
+    if (fs.existsSync(targetPath)) {
+      fs.unlinkSync(targetPath);
+    }
+  } catch (err) {
+    console.warn(`[Upload Service] Failed to remove temp file ${targetPath}:`, err.message);
+  }
+}
+
+function safeRemoveDir(dirPath) {
+  if (!dirPath) return;
+  try {
+    if (fs.existsSync(dirPath)) {
+      fs.readdirSync(dirPath).forEach((entry) => {
+        safeUnlink(path.join(dirPath, entry));
+      });
+      fs.rmdirSync(dirPath);
+    }
+  } catch (err) {
+    console.warn(`[Upload Service] Failed to remove temp directory ${dirPath}:`, err.message);
+  }
+}
+
+const corsOptions = createCorsOptions({
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: [
     'Origin',
@@ -30,29 +75,11 @@ app.use(cors({
     'X-Request-ID'
   ],
   exposedHeaders: ['Content-Range', 'Accept-Ranges', 'ETag']
-}));
+});
 
-app.options('*', cors({
-  origin: (origin, callback) => {
-    callback(null, true);
-  },
-  credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: [
-    'Origin',
-    'X-Requested-With',
-    'Content-Type',
-    'Accept',
-    'Authorization',
-    'Range',
-    'X-Upload-Id',
-    'X-Chunk-Index',
-    'X-Correlation-ID',
-    'X-Request-ID'
-  ],
-  exposedHeaders: ['Content-Range', 'Accept-Ranges', 'ETag']
-}));
-app.use(express.json());
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
+app.use(express.json({ limit: '5mb' }));
 
 // Normalize double slashes in URL paths (e.g. /uploads//file.mp4 -> /uploads/file.mp4)
 app.use((req, res, next) => {
@@ -102,15 +129,18 @@ const minioClient = new Minio.Client({
 
 // Dedicated streaming & static handler for /uploads/*
 app.get('/uploads/:filename(*)', async (req, res, next) => {
-  const cleanFilename = req.params.filename.replace(/^\/+/, '');
-  const filePath = path.join(staticUploadsDir, cleanFilename);
+  const cleanFilename = String(req.params.filename || '').replace(/^\/+/, '');
+  const filePath = resolveSafePath(staticUploadsDir, cleanFilename);
+  if (!filePath) {
+    return res.status(400).json({ error: 'Invalid upload file path' });
+  }
   const ext = path.extname(cleanFilename).toLowerCase();
 
   const reqOrigin = req.headers.origin;
-  if (reqOrigin) {
+  if (reqOrigin && isTrustedOrigin(reqOrigin)) {
     res.header('Access-Control-Allow-Origin', reqOrigin);
     res.header('Access-Control-Allow-Credentials', 'true');
-  } else {
+  } else if (!reqOrigin) {
     res.header('Access-Control-Allow-Origin', '*');
   }
   res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Range, Authorization, X-Upload-Id, X-Chunk-Index');
@@ -136,24 +166,26 @@ app.get('/uploads/:filename(*)', async (req, res, next) => {
     const contentType = mimeTypes[ext] || 'application/octet-stream';
 
     if (range && (ext === '.mp4' || ext === '.webm' || ext === '.ogg')) {
-      const parts = range.replace(/bytes=/, "").split("-");
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-      const chunksize = (end - start) + 1;
+      const parsedRange = parseByteRange(range, fileSize);
+      if (parsedRange.error) {
+        res.setHeader('Content-Range', `bytes */${fileSize}`);
+        return res.status(416).end();
+      }
+      const { start, end, chunkSize } = parsedRange;
       const file = fs.createReadStream(filePath, { start, end });
       const head = {
         'Content-Range': `bytes ${start}-${end}/${fileSize}`,
         'Accept-Ranges': 'bytes',
-        'Content-Length': chunksize,
+        'Content-Length': chunkSize,
         'Content-Type': contentType,
       };
       res.writeHead(206, head);
       file.on('error', () => {
-        try { file.destroy(); } catch (e) {}
+        safeDestroyStream(file, 'range read stream');
         if (!res.headersSent) res.status(500).end();
       });
       res.on('close', () => {
-        try { file.destroy(); } catch (e) {}
+        safeDestroyStream(file, 'range read stream on close');
       });
       return file.pipe(res);
     } else {
@@ -165,11 +197,11 @@ app.get('/uploads/:filename(*)', async (req, res, next) => {
       res.writeHead(200, head);
       const file = fs.createReadStream(filePath);
       file.on('error', () => {
-        try { file.destroy(); } catch (e) {}
+        safeDestroyStream(file, 'full read stream');
         if (!res.headersSent) res.status(500).end();
       });
       res.on('close', () => {
-        try { file.destroy(); } catch (e) {}
+        safeDestroyStream(file, 'full read stream on close');
       });
       return file.pipe(res);
     }
@@ -183,9 +215,15 @@ app.get('/uploads/:filename(*)', async (req, res, next) => {
         await minioClient.statObject(minioBucket, objKey);
         const presignedUrl = await minioClient.presignedGetObject(minioBucket, objKey, 3600);
         return res.redirect(302, presignedUrl);
-      } catch (err) {}
+      } catch (err) {
+        if (err && err.code && err.code !== 'NotFound' && err.code !== 'NoSuchKey') {
+          console.warn(`[Upload Service] MinIO statObject failed for ${objKey}:`, err.message);
+        }
+      }
     }
-  } catch (e) {}
+  } catch (e) {
+    console.warn('[Upload Service] MinIO lookup skipped:', e.message);
+  }
 
   // 3. Graceful fallback for historical/deleted test media so UI NEVER gets 404
   if (['.jpg', '.jpeg', '.png', '.webp', '.gif', '.svg'].includes(ext)) {
@@ -216,22 +254,34 @@ if (!fs.existsSync(tempDir)) {
   fs.mkdirSync(tempDir, { recursive: true });
 }
 
-// Multer for temp chunk upload
+// Multer for temp chunk upload with strict path validation and size limits
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
-    const uploadId = req.body?.uploadId || req.query?.uploadId || req.headers['x-upload-id'];
-    const chunkPath = path.join(tempDir, uploadId || 'default');
+    const rawUploadId = req.body?.uploadId || req.query?.uploadId || req.headers['x-upload-id'];
+    const safeUploadId = sanitizeIdentifier(rawUploadId, /^[a-zA-Z0-9_-]{8,80}$/) || 'default';
+    const chunkPath = resolveSafePath(tempDir, safeUploadId);
+    if (!chunkPath) {
+      return cb(new Error('Invalid uploadId'));
+    }
     if (!fs.existsSync(chunkPath)) {
       fs.mkdirSync(chunkPath, { recursive: true });
     }
     cb(null, chunkPath);
   },
   filename: (req, file, cb) => {
-    const chunkIndex = req.body?.chunkIndex !== undefined ? req.body.chunkIndex : (req.query?.chunkIndex !== undefined ? req.query.chunkIndex : req.headers['x-chunk-index']);
-    cb(null, `part-${chunkIndex !== undefined ? chunkIndex : '0'}`);
+    const rawIndex = req.body?.chunkIndex !== undefined ? req.body.chunkIndex : (req.query?.chunkIndex !== undefined ? req.query.chunkIndex : req.headers['x-chunk-index']);
+    const parsedIndex = rawIndex !== undefined ? Number.parseInt(String(rawIndex), 10) : 0;
+    const safeIndex = Number.isInteger(parsedIndex) && parsedIndex >= 0 && parsedIndex <= 50000 ? parsedIndex : 0;
+    cb(null, `part-${safeIndex}`);
   }
 });
-const upload = multer({ storage });
+const upload = multer({
+  storage,
+  limits: {
+    fileSize: 100 * 1024 * 1024,
+    files: 1
+  }
+});
 
 // ================= DYNAMIC VIDEO SUBTITLE & TRANSCRIPT GENERATION =================
 const SUBTITLE_LANGUAGES = [
@@ -240,8 +290,6 @@ const SUBTITLE_LANGUAGES = [
   { code: 'kn', label: 'Kannada' },
   { code: 'te', label: 'Telugu' }
 ];
-
-const { execFile } = require('child_process');
 
 const extractAndUploadSubtitles = async (videoId, videoFilePath, fileName) => {
   const subtitlesMap = {};
@@ -261,7 +309,7 @@ const extractAndUploadSubtitles = async (videoId, videoFilePath, fileName) => {
 
     // Execute Python Whisper transcription and translation on the real video file with timeout
     const transcribeOutput = await new Promise((resolve, reject) => {
-      const child = execFile('python', [pythonScript, '--video', videoFilePath, '--output_dir', vttOutputDir], {
+      execFile('python', [pythonScript, '--video', videoFilePath, '--output_dir', vttOutputDir], {
         maxBuffer: 50 * 1024 * 1024,
         timeout: 300000 // 5m timeout for large videos
       }, (err, stdout, stderr) => {
@@ -352,12 +400,7 @@ const extractAndUploadSubtitles = async (videoId, videoFilePath, fileName) => {
   } catch (err) {
     console.error('[Whisper AI] Transcription warning, applying fallback subtitles:', err.message);
     // Cleanup temp VTT output directory if exists
-    if (fs.existsSync(vttOutputDir)) {
-      try {
-        fs.readdirSync(vttOutputDir).forEach(f => fs.unlinkSync(path.join(vttOutputDir, f)));
-        fs.rmdirSync(vttOutputDir);
-      } catch (e) {}
-    }
+    safeRemoveDir(vttOutputDir);
 
     // Always generate baseline subtitles in MinIO so user always gets subtitle tracks and transcripts
     for (const langObj of SUBTITLE_LANGUAGES) {
@@ -401,16 +444,25 @@ const extractAndUploadSubtitles = async (videoId, videoFilePath, fileName) => {
   }
 };
 
+const BLOCKED_UPLOAD_EXTENSIONS = new Set(['.exe', '.bat', '.cmd', '.sh', '.ps1', '.msi', '.dll', '.com', '.scr']);
+
 // 1. Initiate Upload
-app.post('/api/upload/initiate', (req, res) => {
-  const { fileName, fileType, fileSize } = req.body;
-  if (!fileName) {
+app.post('/api/upload/initiate', uploadRateLimiter, (req, res) => {
+  const { fileName } = req.body;
+  if (!fileName || typeof fileName !== 'string' || !fileName.trim()) {
     return res.status(400).json({ error: 'fileName is required' });
   }
+  const safeBaseName = path.basename(fileName.trim());
+  const ext = path.extname(safeBaseName).toLowerCase();
+  if (BLOCKED_UPLOAD_EXTENSIONS.has(ext)) {
+    return res.status(400).json({ error: 'Executable file types are not allowed' });
+  }
+
   const uploadId = crypto.randomBytes(16).toString('hex');
-  
-  // Create unique subfolder
-  const chunkPath = path.join(tempDir, uploadId);
+  const chunkPath = resolveSafePath(tempDir, uploadId);
+  if (!chunkPath) {
+    return res.status(500).json({ error: 'Failed to allocate upload session path' });
+  }
   if (!fs.existsSync(chunkPath)) {
     fs.mkdirSync(chunkPath, { recursive: true });
   }
@@ -420,24 +472,28 @@ app.post('/api/upload/initiate', (req, res) => {
 });
 
 // 2. Upload Chunk
-app.post('/api/upload/chunk', upload.single('chunk'), (req, res) => {
-  const uploadId = req.body?.uploadId || req.query?.uploadId || req.headers['x-upload-id'];
-  const chunkIndex = req.body?.chunkIndex !== undefined ? req.body.chunkIndex : (req.query?.chunkIndex !== undefined ? req.query.chunkIndex : req.headers['x-chunk-index']);
-  if (!uploadId || chunkIndex === undefined) {
-    return res.status(400).json({ error: 'uploadId and chunkIndex are required' });
+app.post('/api/upload/chunk', uploadRateLimiter, upload.single('chunk'), (req, res) => {
+  const rawUploadId = req.body?.uploadId || req.query?.uploadId || req.headers['x-upload-id'];
+  const uploadId = sanitizeIdentifier(rawUploadId, /^[a-zA-Z0-9_-]{8,80}$/);
+  const rawChunkIndex = req.body?.chunkIndex !== undefined ? req.body.chunkIndex : (req.query?.chunkIndex !== undefined ? req.query.chunkIndex : req.headers['x-chunk-index']);
+  const chunkIndex = rawChunkIndex !== undefined ? Number.parseInt(String(rawChunkIndex), 10) : NaN;
+  if (!uploadId || !Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex > 50000) {
+    return res.status(400).json({ error: 'Valid uploadId and non-negative integer chunkIndex are required' });
   }
   res.json({ success: true, chunkIndex });
 });
 
 // 3. Complete Chunked Upload (Assembles & uploads to MinIO & generates presigned URL)
-app.post('/api/upload/complete', async (req, res) => {
-  const { uploadId, fileName, totalChunks, duration } = req.body;
-  if (!uploadId || !fileName || !totalChunks) {
-    return res.status(400).json({ error: 'Missing required parameters: uploadId, fileName, totalChunks' });
+app.post('/api/upload/complete', uploadRateLimiter, async (req, res) => {
+  const { uploadId: rawUploadId, fileName, totalChunks: rawTotalChunks } = req.body;
+  const uploadId = sanitizeIdentifier(rawUploadId, /^[a-zA-Z0-9_-]{8,80}$/);
+  const totalChunks = Number.parseInt(String(rawTotalChunks), 10);
+  if (!uploadId || !fileName || !Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 10000) {
+    return res.status(400).json({ error: 'Valid uploadId, fileName, and totalChunks (1-10000) are required' });
   }
 
-  const chunkPath = path.join(tempDir, uploadId);
-  if (!fs.existsSync(chunkPath)) {
+  const chunkPath = resolveSafePath(tempDir, uploadId);
+  if (!chunkPath || !fs.existsSync(chunkPath)) {
     return res.status(400).json({ error: 'Upload session not found or expired' });
   }
 
@@ -450,9 +506,13 @@ app.post('/api/upload/complete', async (req, res) => {
   }
 
   // Generate unique file ID and MinIO object key
+  const safeBaseName = path.basename(String(fileName).trim());
   const fileId = crypto.randomUUID();
-  const fileExtension = path.extname(fileName);
-  const isVideoFile = /\.(mp4|webm|mkv|mov|avi|flv|wmv|m4v|3gp)$/i.test(fileName);
+  const fileExtension = path.extname(safeBaseName);
+  if (BLOCKED_UPLOAD_EXTENSIONS.has(fileExtension.toLowerCase())) {
+    return res.status(400).json({ error: 'Executable file types are not allowed' });
+  }
+  const isVideoFile = /\.(mp4|webm|mkv|mov|avi|flv|wmv|m4v|3gp)$/i.test(safeBaseName);
   const objectName = `uploads/${fileId}${fileExtension}`;
   const assembledFilePath = path.join(tempDir, `${fileId}${fileExtension}`);
 
@@ -499,13 +559,13 @@ app.post('/api/upload/complete', async (req, res) => {
           const localDestPath = path.join(publicUploadsDir, `${fileId}${fileExtension}`);
           try {
             fs.copyFileSync(assembledFilePath, localDestPath);
-          } catch (e) {}
+          } catch (copyErr) {
+            console.warn('[Upload Service] Failed to write local fallback copy:', copyErr.message);
+          }
 
           break;
         } catch (uploadErr) {
-          if (fileStream) {
-            try { fileStream.destroy(); } catch (e) {}
-          }
+          safeDestroyStream(fileStream, 'MinIO upload stream');
           console.warn(`MinIO upload attempt ${attempt} failed:`, uploadErr.message);
           if (attempt === 3) throw uploadErr;
           await new Promise(r => setTimeout(r, 400));
@@ -580,16 +640,8 @@ app.post('/api/upload/complete', async (req, res) => {
     }
 
     // Clean up temporary chunk directory and assembled temporary file to preserve disk space
-    try {
-      fs.readdirSync(chunkPath).forEach(file => {
-        try { fs.unlinkSync(path.join(chunkPath, file)); } catch (e) {}
-      });
-      fs.rmdirSync(chunkPath);
-    } catch (e) {}
-
-    if (fs.existsSync(assembledFilePath)) {
-      try { fs.unlinkSync(assembledFilePath); } catch (e) {}
-    }
+    safeRemoveDir(chunkPath);
+    safeUnlink(assembledFilePath);
 
     return res.json({
       success: true,
@@ -605,15 +657,13 @@ app.post('/api/upload/complete', async (req, res) => {
     });
   } catch (err) {
     console.error("Assembly or upload error:", err);
-    if (fs.existsSync(assembledFilePath)) {
-      try { fs.unlinkSync(assembledFilePath); } catch (e) {}
-    }
+    safeUnlink(assembledFilePath);
     res.status(500).json({ error: err.message || 'Assembly/Upload failed' });
   }
 });
 
 // 4. Register Video Metadata & notify n8n
-app.post('/api/upload/register-video', async (req, res) => {
+app.post('/api/upload/register-video', uploadRateLimiter, async (req, res) => {
   const { title, description, message, category, tags, visibility, videoUrl, thumbnailUrl, fileId } = req.body;
   const authHeader = req.headers['authorization'];
   const notifMsg = message || `"${title}" has been uploaded. Watch it now!`;
@@ -660,43 +710,61 @@ app.post('/api/upload/register-video', async (req, res) => {
 });
 
 // 5. On-Demand Subtitle and Transcript Generation (Downloads from MinIO if needed or reads file)
-app.post('/api/upload/generate-subtitles', async (req, res) => {
+app.post('/api/upload/generate-subtitles', uploadRateLimiter, async (req, res) => {
   const { videoId, fileName, filePath } = req.body;
-  const vidId = videoId || crypto.randomUUID();
-  const targetFileName = fileName || 'video.mp4';
+  const vidId = sanitizeIdentifier(videoId) || crypto.randomUUID();
+  const targetFileName = path.basename(String(fileName || 'video.mp4').trim()) || 'video.mp4';
+  const rawExt = path.extname(targetFileName).toLowerCase();
+  const ext = /^\.[a-z0-9]{1,8}$/.test(rawExt) ? rawExt : '.mp4';
   let tempLocalFile = null;
 
   try {
-    let videoToProcess = filePath;
+    let videoToProcess = null;
+    if (typeof filePath === 'string' && filePath.trim()) {
+      const candidateName = path.basename(filePath.trim());
+      const safeLocal = resolveSafePath(staticUploadsDir, candidateName);
+      const safeTemp = resolveSafePath(tempDir, candidateName);
+      if (safeLocal && fs.existsSync(safeLocal)) {
+        videoToProcess = safeLocal;
+      } else if (safeTemp && fs.existsSync(safeTemp)) {
+        videoToProcess = safeTemp;
+      }
+    }
 
-    if (!videoToProcess || !fs.existsSync(videoToProcess)) {
-      const ext = path.extname(targetFileName) || '.mp4';
-      const localCandidate = path.join(__dirname, 'public', 'uploads', `${vidId}${ext}`);
-      if (fs.existsSync(localCandidate)) {
+    if (!videoToProcess) {
+      const localCandidate = resolveSafePath(staticUploadsDir, `${vidId}${ext}`);
+      if (localCandidate && fs.existsSync(localCandidate)) {
         videoToProcess = localCandidate;
       } else {
         // Check if file exists in MinIO under uploads/ or if object key exists
         const objectName = `uploads/${vidId}${ext}`;
-        tempLocalFile = path.join(tempDir, `download_${vidId}${ext}`);
-        
+        tempLocalFile = resolveSafePath(tempDir, `download_${vidId}${ext}`);
+        if (!tempLocalFile) {
+          return res.status(400).json({ error: 'Invalid video identifier or extension' });
+        }
+
         try {
           await minioClient.fGetObject(minioBucket, objectName, tempLocalFile);
           videoToProcess = tempLocalFile;
         } catch (minioErr) {
-          // If not in MinIO, create a synthetic test video to demonstrate dynamic extraction
-          console.log(`[Upload Service] Object not found in MinIO, creating local buffer for transcription:`, minioErr.message);
+          // If not in MinIO, create a synthetic test video safely passing output path via argv
+          console.log('[Upload Service] Object not found in MinIO, creating local buffer for transcription:', minioErr.message);
           videoToProcess = tempLocalFile;
-          const { execFileSync } = require('child_process');
-          execFileSync('python', ['-c', `import imageio_ffmpeg, subprocess; subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-y', '-f', 'lavfi', '-i', 'sine=frequency=1000:duration=5', '-c:a', 'aac', r'${tempLocalFile}'])`]);
+          execFileSync(
+            'python',
+            [
+              '-c',
+              'import sys, imageio_ffmpeg, subprocess; subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-f", "lavfi", "-i", "sine=frequency=1000:duration=5", "-c:a", "aac", sys.argv[1]], check=True)',
+              tempLocalFile
+            ],
+            { timeout: 60000 }
+          );
         }
       }
     }
 
     const data = await extractAndUploadSubtitles(vidId, videoToProcess, targetFileName);
-    
-    if (tempLocalFile && fs.existsSync(tempLocalFile)) {
-      try { fs.unlinkSync(tempLocalFile); } catch (e) {}
-    }
+    safeUnlink(tempLocalFile);
 
     res.json({
       success: true,
@@ -704,9 +772,7 @@ app.post('/api/upload/generate-subtitles', async (req, res) => {
     });
   } catch (err) {
     console.error("Failed to generate subtitles:", err);
-    if (tempLocalFile && fs.existsSync(tempLocalFile)) {
-      try { fs.unlinkSync(tempLocalFile); } catch (e) {}
-    }
+    safeUnlink(tempLocalFile);
     res.status(500).json({ error: err.message || 'Subtitle generation failed' });
   }
 });

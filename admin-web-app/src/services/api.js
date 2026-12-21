@@ -1,11 +1,110 @@
-import { getAssetUrl, getAssetBaseUrl } from '../utils/assetUrl';
-import { getApiBaseUrl, calculateBackoffDelay } from '../utils/apiUrl';
+import { isLearnerRole } from '@xlurn/shared/roles';
+import { getAssetBaseUrl } from '../utils/assetUrl';
+import { getApiBaseUrl, validateApiOrigin } from '../utils/apiUrl';
+import { getConfiguredWebhookBaseUrl } from '../utils/envConfig';
 import logger from '../utils/logger';
-export { getAssetUrl, getAssetBaseUrl, getApiBaseUrl, calculateBackoffDelay };
+import { toast } from '../context/ToastContext';
+
+export { getAssetUrl, getAssetBaseUrl } from '../utils/assetUrl';
+export { getApiBaseUrl, calculateBackoffDelay, ALLOWED_ORIGINS, validateApiOrigin } from '../utils/apiUrl';
+
+// Canonical session expiry window (1 hour in milliseconds) shared across auth & activity timers
+export const SESSION_TTL_MS = 60 * 60 * 1000;
+// Safe upper bound for server-issued or stored session expiry timestamps (24 hours)
+export const MAX_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Parses an expiry timestamp using Number() + Number.isFinite() and clamps it
+ * to [1, now + maxFutureMs]. Returns null for missing, blank, non-finite, or <= 0 values.
+ */
+export const parseExpiryTimestamp = (
+  rawValue,
+  { now = Date.now(), maxFutureMs = MAX_SESSION_TTL_MS } = {}
+) => {
+  if (rawValue === null || rawValue === undefined || typeof rawValue === 'boolean') {
+    return null;
+  }
+  const str = String(rawValue).trim();
+  if (!str) {
+    return null;
+  }
+  const parsed = Number(str);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return null;
+  }
+  return Math.min(parsed, now + maxFutureMs);
+};
+
+/**
+ * Parses an activity timestamp using Number() + Number.isFinite() and clamps it
+ * to [1, now]. Returns null for missing, blank, non-finite, or <= 0 values.
+ */
+export const parseActivityTimestamp = (rawValue, { now = Date.now() } = {}) => {
+  if (rawValue === null || rawValue === undefined || typeof rawValue === 'boolean') {
+    return null;
+  }
+  const str = String(rawValue).trim();
+  if (!str) {
+    return null;
+  }
+  const parsed = Number(str);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return null;
+  }
+  return Math.min(parsed, now);
+};
 
 export const getBaseUrl = () => {
-  const url = getApiBaseUrl() || process.env.REACT_APP_WEBHOOK_BASE_URL || 'https://uat-02-admin-api.darpanx.com/webhook';
-  return (url || '').trim().replace(/\/+$/, '');
+  const url = getApiBaseUrl() || getConfiguredWebhookBaseUrl() || 'https://uat-02-admin-api.darpanx.com/webhook';
+  return validateApiOrigin(url);
+};
+
+// Router-independent authentication expiration error & central subscriber registry
+const authExpiredListeners = new Set();
+let activeRefreshPromise = null;
+
+export const createAuthExpiredError = (message = 'Session expired. Please login again.') =>
+  Object.assign(new Error(message), {
+    status: 401,
+    statusCode: 401,
+    code: 'AUTH_EXPIRED',
+    redirect: '/login',
+  });
+
+export const onAuthExpired = (listener) => {
+  if (typeof listener !== 'function') return () => {};
+  authExpiredListeners.add(listener);
+  return () => {
+    authExpiredListeners.delete(listener);
+  };
+};
+
+export const notifyAuthExpired = (error) => {
+  const authError = error?.code === 'AUTH_EXPIRED' ? error : createAuthExpiredError(error?.message);
+  authExpiredListeners.forEach((listener) => {
+    try {
+      listener(authError);
+    } catch (listenerErr) {
+      logger.error('Auth expired listener failed:', listenerErr);
+    }
+  });
+};
+
+const refreshAuthSession = async (baseUrl) => {
+  if (!activeRefreshPromise) {
+    activeRefreshPromise = (async () => {
+      const refreshResponse = await fetch(`${baseUrl}/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({}),
+      });
+      return refreshResponse.ok;
+    })().finally(() => {
+      activeRefreshPromise = null;
+    });
+  }
+  return activeRefreshPromise;
 };
 
 // Token validation helper
@@ -24,41 +123,103 @@ export const isValidToken = (token) => {
   return true;
 };
 
+// Parse JWT payload safely without external dependencies
+export const parseJwtPayload = (token) => {
+  if (!isValidToken(token)) return null;
+  try {
+    const parts = token.trim().split('.');
+    if (parts.length !== 3) return null;
+    const base64Url = parts[1];
+    const base64 = base64Url.replaceAll('-', '+').replaceAll('_', '/');
+    const jsonPayload = decodeURIComponent(
+      atob(base64)
+        .split('')
+        .map((c) => '%' + ('00' + c.codePointAt(0).toString(16)).slice(-2))
+        .join('')
+    );
+    return JSON.parse(jsonPayload);
+  } catch (error) {
+    logger.warn('Failed to parse JWT payload:', error);
+    return null;
+  }
+};
+
+// Validates whether a token is missing/invalid or its JWT exp claim has passed
+export const isTokenExpired = (token) => {
+  if (!isValidToken(token)) return true;
+  const payload = parseJwtPayload(token);
+  if (!payload || typeof payload !== 'object') {
+    // Non-JWT opaque token: rely on session expiry window and backend verifySession
+    return false;
+  }
+  if (typeof payload.exp !== 'number') {
+    return false;
+  }
+  const expSeconds = payload.exp > 1e11 ? Math.floor(payload.exp / 1000) : payload.exp;
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  return expSeconds <= nowSeconds;
+};
+
 let inMemoryAdminUser = null;
 let inMemoryAccessToken = null;
 let inMemoryRefreshToken = null;
 
-// Session Expiration Checker: Verifies whether the session has expired before routes render
+// Session Expiration Checker: Verifies whether the session or JWT token has expired before routes render
 export const isSessionExpired = () => {
   try {
+    const storedToken =
+      inMemoryRefreshToken ||
+      inMemoryAccessToken ||
+      sessionStorage.getItem('admin_session_refresh_token') ||
+      sessionStorage.getItem('admin_session_access_token') ||
+      localStorage.getItem('admin_refreshToken') ||
+      localStorage.getItem('admin_accessToken') ||
+      localStorage.getItem('refreshToken') ||
+      localStorage.getItem('accessToken') ||
+      localStorage.getItem('token');
+
+    if (isValidToken(storedToken) && isTokenExpired(storedToken)) {
+      return true;
+    }
+
+    const now = Date.now();
     const expStr = sessionStorage.getItem('admin_session_expires_at');
-    if (expStr) {
-      const expiresAt = parseInt(expStr, 10);
-      if (!isNaN(expiresAt) && Date.now() >= expiresAt) {
-        return true;
+    if (expStr !== null) {
+      const expiresAt = parseExpiryTimestamp(expStr, { now });
+      if (expiresAt === null) {
+        return true; // Fail closed on invalid or non-finite stored expiry
       }
-      return false;
+      return now >= expiresAt;
     }
     const lastActStr = localStorage.getItem('lastUserActivity');
-    if (lastActStr) {
-      const lastAct = parseInt(lastActStr, 10);
-      if (!isNaN(lastAct) && Date.now() - lastAct > 60 * 60 * 1000) {
-        return true;
+    if (lastActStr !== null) {
+      const lastAct = parseActivityTimestamp(lastActStr, { now });
+      if (lastAct === null) {
+        return true; // Fail closed on invalid or non-finite activity timestamp
       }
-      return false;
+      return now - lastAct > SESSION_TTL_MS;
     }
     // If neither expiration timestamp is present, verify whether user profile exists
     const hasUser = !!sessionStorage.getItem('admin_session_user') || !!localStorage.getItem('admin_user') || !!localStorage.getItem('user');
     return !hasUser;
-  } catch (e) {
-    return false;
+  } catch (error) {
+    logger.warn('Failed to evaluate session expiration:', error);
+    return true;
   }
 };
 
 // Store session metadata and active session tokens.
 export const setSessionData = (user, expiresAt = null, tokens = null) => {
   inMemoryAdminUser = user || null;
-  const expiryTime = expiresAt || (Date.now() + 60 * 60 * 1000);
+  const now = Date.now();
+  let expiryTime;
+  if (expiresAt === null || expiresAt === undefined) {
+    expiryTime = now + SESSION_TTL_MS;
+  } else {
+    const parsedExpiry = parseExpiryTimestamp(expiresAt, { now });
+    // Fail closed to 0 (immediately expired) if an explicit non-nullish expiry is invalid/non-finite
+    expiryTime = parsedExpiry === null ? 0 : parsedExpiry;
+  }
   try {
     sessionStorage.setItem('admin_session_expires_at', expiryTime.toString());
     if (user) {
@@ -86,7 +247,10 @@ export const setSessionData = (user, expiresAt = null, tokens = null) => {
       }
     }
     localStorage.setItem('lastUserActivity', Date.now().toString());
-  } catch (e) {}
+  } catch (error) {
+    logger.error('Failed to store session data in browser storage:', error);
+    toast.error('Unable to save your session. Please check browser storage settings.');
+  }
 };
 
 export const getAccessToken = () => {
@@ -105,7 +269,9 @@ export const getAccessToken = () => {
       inMemoryAccessToken = loc.trim();
       return inMemoryAccessToken;
     }
-  } catch (e) {}
+  } catch (error) {
+    logger.error('Failed to read access token from browser storage:', error);
+  }
   return null;
 };
 
@@ -125,7 +291,9 @@ export const getRefreshToken = () => {
       inMemoryRefreshToken = loc.trim();
       return inMemoryRefreshToken;
     }
-  } catch (e) {}
+  } catch (error) {
+    logger.error('Failed to read refresh token from browser storage:', error);
+  }
   return null;
 };
 
@@ -133,25 +301,40 @@ export const setTokens = (accessToken, refreshToken) => {
   if (isSessionExpired()) return;
   if (accessToken) {
     inMemoryAccessToken = accessToken;
-    try { sessionStorage.setItem('admin_session_access_token', accessToken); } catch (e) {}
+    try {
+      sessionStorage.setItem('admin_session_access_token', accessToken);
+    } catch (error) {
+      logger.warn('Failed to save access token in sessionStorage:', error);
+    }
     try {
       localStorage.setItem('admin_accessToken', accessToken);
       localStorage.setItem('accessToken', accessToken);
-    } catch (e) {}
+    } catch (error) {
+      logger.error('Failed to save access token in localStorage:', error);
+      toast.error('Unable to save session credentials. Please check browser storage settings.');
+    }
   }
   if (refreshToken) {
     inMemoryRefreshToken = refreshToken;
-    try { sessionStorage.setItem('admin_session_refresh_token', refreshToken); } catch (e) {}
+    try {
+      sessionStorage.setItem('admin_session_refresh_token', refreshToken);
+    } catch (error) {
+      logger.warn('Failed to save refresh token in sessionStorage:', error);
+    }
     try {
       localStorage.setItem('admin_refreshToken', refreshToken);
       localStorage.setItem('refreshToken', refreshToken);
       localStorage.setItem('token', refreshToken);
-    } catch (e) {}
+    } catch (error) {
+      logger.error('Failed to save refresh token in localStorage:', error);
+    }
   }
 };
 
+// Default timeout for waiting on backend logout before forcing local session cleanup
+export const LOGOUT_TIMEOUT_MS = 5000;
+
 export const clearTokens = () => {
-  const baseUrl = getBaseUrl();
   inMemoryAdminUser = null;
   inMemoryAccessToken = null;
   inMemoryRefreshToken = null;
@@ -181,18 +364,13 @@ export const clearTokens = () => {
     localStorage.removeItem('serverUrl');
     localStorage.removeItem('rememberedPassword');
     localStorage.removeItem('lastUserActivity');
-  } catch (e) {}
-
-  // Request backend to clear httpOnly cookies if supported
-  try {
-    if (baseUrl && !baseUrl.includes('darpanx.com')) {
-      fetch(`${baseUrl}/auth/logout`, {
-        method: 'POST',
-        credentials: 'include'
-      }).catch(() => {});
-    }
-  } catch (e) {}
+  } catch (error) {
+    logger.warn('Failed to clear tokens from browser storage:', error);
+  }
 };
+
+const isValidAdminProfile = (candidate) =>
+  Boolean(candidate && typeof candidate === 'object' && !isLearnerRole(candidate.role ?? candidate.role_id));
 
 export const getCurrentUser = () => {
   try {
@@ -200,36 +378,24 @@ export const getCurrentUser = () => {
       return null;
     }
     if (inMemoryAdminUser) {
-      const role = String(inMemoryAdminUser.role || inMemoryAdminUser.role_id || '').toLowerCase();
-      if (role === 'user' || role === 'student' || role === 'end_user') return null;
-      return inMemoryAdminUser;
+      return isValidAdminProfile(inMemoryAdminUser) ? inMemoryAdminUser : null;
     }
-    const stored = sessionStorage.getItem('admin_session_user');
-    if (stored) {
-      const parsed = JSON.parse(stored);
-      const role = String(parsed.role || parsed.role_id || '').toLowerCase();
-      if (role === 'user' || role === 'student' || role === 'end_user') return null;
-      inMemoryAdminUser = parsed;
-      return parsed;
-    }
-    const locAdmin = localStorage.getItem('admin_user');
-    if (locAdmin) {
-      const parsed = JSON.parse(locAdmin);
-      const role = String(parsed.role || parsed.role_id || '').toLowerCase();
-      if (role === 'user' || role === 'student' || role === 'end_user') return null;
-      inMemoryAdminUser = parsed;
-      return parsed;
-    }
-    const locUser = localStorage.getItem('user');
-    if (locUser) {
-      const parsed = JSON.parse(locUser);
-      const role = String(parsed.role || parsed.role_id || '').toLowerCase();
-      if (role === 'user' || role === 'student' || role === 'end_user') return null;
+    const storageReaders = [
+      () => sessionStorage.getItem('admin_session_user'),
+      () => localStorage.getItem('admin_user'),
+      () => localStorage.getItem('user')
+    ];
+    for (const readStored of storageReaders) {
+      const raw = readStored();
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      if (!isValidAdminProfile(parsed)) return null;
       inMemoryAdminUser = parsed;
       return parsed;
     }
     return null;
   } catch (e) {
+    logger.warn('Failed to read cached admin user profile:', e);
     return null;
   }
 };
@@ -241,7 +407,10 @@ export const setCurrentUser = (user) => {
       sessionStorage.setItem('admin_session_user', JSON.stringify(user));
       localStorage.setItem('admin_user', JSON.stringify(user));
       localStorage.setItem('user', JSON.stringify(user));
-    } catch (e) {}
+    } catch (error) {
+      logger.error('Failed to save current user profile to storage:', error);
+      toast.error('Unable to save user session locally. Please check browser storage.');
+    }
   }
 };
 
@@ -250,6 +419,12 @@ export const verifySession = async () => {
   if (isSessionExpired()) {
     clearTokens();
     return { valid: false, message: 'Session expired' };
+  }
+
+  const token = getRefreshToken() || getAccessToken();
+  if (token && (!isValidToken(token) || isTokenExpired(token))) {
+    clearTokens();
+    return { valid: false, message: 'Token expired' };
   }
 
   const baseUrl = getBaseUrl();
@@ -265,7 +440,6 @@ export const verifySession = async () => {
 
   try {
     const url = `${baseUrl}/auth/verify-session`;
-    const token = getRefreshToken() || getAccessToken();
     const headers = { 'Accept': 'application/json' };
     if (isValidToken(token)) {
       headers['Authorization'] = `Bearer ${token.trim()}`;
@@ -278,379 +452,481 @@ export const verifySession = async () => {
 
     if (response.ok) {
       const data = await response.json();
-      if (data && data.valid && data.user) {
-        const expiresAt = data.expiresAt || (Date.now() + 60 * 60 * 1000);
-        // Overwrite client user with authoritative server-verified session user
-        setSessionData(data.user, expiresAt);
-        return { valid: true, user: data.user, expiresAt };
+      if (data?.valid && data?.user) {
+        const now = Date.now();
+        let serverExpiresAt = now + SESSION_TTL_MS;
+        if (data.expiresAt !== undefined && data.expiresAt !== null) {
+          serverExpiresAt = parseExpiryTimestamp(data.expiresAt, { now });
+          if (serverExpiresAt === null || now >= serverExpiresAt) {
+            clearTokens();
+            return { valid: false, message: 'Session expired' };
+          }
+        }
+        // Overwrite client user with authoritative server-verified session user & clamped expiry
+        setSessionData(data.user, serverExpiresAt);
+        return { valid: true, user: data.user, expiresAt: serverExpiresAt };
       }
     }
 
     clearTokens();
     return { valid: false, message: 'Invalid session' };
   } catch (err) {
-    console.error("Session verification network error:", err);
-    // If backend is momentarily unreachable but local session is within expiry window
-    if (!isSessionExpired() && getCurrentUser()) {
-      return { valid: true, user: getCurrentUser() };
-    }
-    clearTokens();
-    return { valid: false };
+    logger.error('Session verification network error:', err);
+    return {
+      valid: false,
+      offline: true,
+      message: 'Unable to reach server to verify session'
+    };
   }
 };
 
 function rc4(key, str) {
-  var s = [], j = 0, x, res = '';
-  var i;
-  for (i = 0; i < 256; i++) { s[i] = i; }
-  for (i = 0; i < 256; i++) {
-    j = (j + s[i] + key.charCodeAt(i % key.length)) % 256;
-    x = s[i]; s[i] = s[j]; s[j] = x;
+  const s = [];
+  let j = 0;
+  let x;
+  let res = '';
+  for (let i = 0; i < 256; i++) {
+    s[i] = i;
   }
-  i = 0; j = 0;
-  for (var y = 0; y < str.length; y++) {
+  for (let i = 0; i < 256; i++) {
+    j = (j + s[i] + key.codePointAt(i % key.length)) % 256;
+    x = s[i];
+    s[i] = s[j];
+    s[j] = x;
+  }
+  let i = 0;
+  j = 0;
+  for (let y = 0; y < str.length; y++) {
     i = (i + 1) % 256;
     j = (j + s[i]) % 256;
-    x = s[i]; s[i] = s[j]; s[j] = x;
-    res += String.fromCharCode(str.charCodeAt(y) ^ s[(s[i] + s[j]) % 256]);
+    x = s[i];
+    s[i] = s[j];
+    s[j] = x;
+    res += String.fromCodePoint(str.codePointAt(y) ^ s[(s[i] + s[j]) % 256]);
   }
   return res;
 }
 
 export function encryptPayload(plaintext) {
-  if (!plaintext) return "";
+  if (!plaintext) return '';
   try {
-    const key = "LurnAxSecretEncryptionKey2026";
-    const utf8Bytes = unescape(encodeURIComponent(plaintext));
+    if (typeof plaintext !== 'string') {
+      throw new TypeError('Plaintext must be a string');
+    }
+    const key = 'LurnAxSecretEncryptionKey2026';
+    const utf8Bytes = Array.from(new TextEncoder().encode(plaintext), (b) => String.fromCodePoint(b)).join('');
     const encryptedBytes = rc4(key, utf8Bytes);
     return btoa(encryptedBytes);
   } catch (e) {
-    return plaintext;
+    logger.warn('Payload encryption failed:', e);
+    throw new Error('payload-encryption-failed');
   }
 }
 
 function decryptUrl(ciphertextBase64) {
-  if (!ciphertextBase64) return "";
+  if (!ciphertextBase64) return '';
   try {
-    const key = "LurnAxSecretEncryptionKey2026";
+    const key = 'LurnAxSecretEncryptionKey2026';
     const decodedBytes = atob(ciphertextBase64);
     const decryptedBytes = rc4(key, decodedBytes);
-    return decodeURIComponent(escape(decryptedBytes));
+    const byteArray = Uint8Array.from(decryptedBytes, (ch) => ch.codePointAt(0));
+    return new TextDecoder().decode(byteArray);
   } catch (e) {
+    logger.debug('Value is not an encrypted payload:', e);
     return ciphertextBase64;
   }
 }
 
-function decryptIfNeeded(val) {
+export function decryptIfNeeded(val) {
   if (typeof val !== 'string' || !val) return val;
-  let res = val;
-  if (!res.startsWith('http://') && !res.startsWith('https://') && !res.startsWith('/') && !res.startsWith('data:')) {
+  if (!val.startsWith('http://') && !val.startsWith('https://') && !val.startsWith('/') && !val.startsWith('data:')) {
     try {
-      const decrypted = decryptUrl(res);
+      const decrypted = decryptUrl(val);
       if (decrypted && (decrypted.startsWith('http://') || decrypted.startsWith('https://') || decrypted.startsWith('/') || decrypted.startsWith('data:'))) {
-        res = decrypted;
+        return decrypted;
       }
-    } catch (e) {}
-  }
-  if (typeof res === 'string') {
-    // Sanitize consecutive slashes in path (preserve http:// or https://)
-    res = res.replace(/([^:])\/\/+/g, '$1/');
-    // Port 5000 is reserved on Windows; rewrite local uploaded asset URLs to upload service on port 5050
-    if (res.includes('localhost:5000')) {
-      res = res.replace('localhost:5000', 'localhost:5050');
+    } catch (error) {
+      logger.error('URL decryption failed:', error);
+      toast.error('Unable to process the requested URL. Please try again.');
     }
   }
-  return res;
+  return val;
 }
 
 // Helper to recursively decrypt response structures
+const DECRYPT_FIELD_KEYS = new Set([
+  'videoUrl',
+  'video_url',
+  'thumbnailUrl',
+  'thumbnail_url',
+  'thumbnail',
+  'banner',
+  'file_url',
+  'fileUrl',
+  'url',
+  'download_url',
+  'file'
+]);
+
+const LIST_URL_SUFFIXES = [
+  '/vdUser',
+  '/admins',
+  '/users',
+  '/adminUsers',
+  '/adminVideos',
+  '/categories',
+  '/videos',
+  '/notifications',
+  '/subscriptions',
+  '/plans'
+];
+
+const LIST_URL_SUBSTRINGS = [
+  '/vdadminUsers',
+  '/vdadminVideos',
+  '/vd_drafts',
+  '/vdDrafts',
+  '/history',
+  '/favorites',
+  '/transactions',
+  '/reports',
+  '/admin-logs',
+  '/monitoring',
+  'analytics'
+];
+
+const LIST_FORM_STEPS = new Set([
+  'getCourseDraft',
+  'getAllAdmins',
+  'getMyUsers',
+  'blockedUsers',
+  'getUserLogs',
+  'getAllVideos',
+  'getAssignedVideos',
+  'getMyVideos',
+  'getAssignedCourse',
+  'getMyCourse',
+  'getCategories',
+  'getVisibilities',
+  'analytics',
+  'getAdmin',
+  'getAdmins',
+  'GetAdmins',
+  'getAdminSA',
+  'GetAdminSA',
+  'getAllCourses',
+  'users_all',
+  'users_logs',
+  'users_blocked',
+  'getAllVidoes',
+  'getSubCategory',
+  'getSubCategories',
+  'subcategory',
+  'levels',
+  'getGender',
+  'getStates',
+  'getCity',
+  'getAthorAdmins',
+  'getAuthorAdmins',
+  'getAuthorAdmin',
+  'GetAuthorAdmin',
+  'authorAdmin',
+  'getClientAdmin',
+  'GetClientAdmin',
+  'list'
+]);
+
+const STATUS_ERROR_MESSAGES = {
+  310: 'Unable to delete, Active users are online!',
+  421: 'Unable to delete client: Active users are currently online.',
+  430: 'Your account has been deactivated. Please contact your administrator for assistance.'
+};
+
+const stripTrailingSlashes = (value) => {
+  let result = (value || '').trim();
+  while (result.endsWith('/')) {
+    result = result.slice(0, -1);
+  }
+  return result;
+};
+
 function decryptResponseData(data) {
   if (!data) return data;
   if (Array.isArray(data)) {
-    return data.map(item => decryptResponseData(item));
+    return data.map((item) => decryptResponseData(item));
   }
-  if (typeof data === 'object') {
-    const keysToDecrypt = ['videoUrl', 'video_url', 'thumbnailUrl', 'thumbnail_url', 'thumbnail', 'banner', 'file_url', 'fileUrl', 'url', 'download_url', 'file'];
-    const result = {};
-    for (const key in data) {
-      if (Object.prototype.hasOwnProperty.call(data, key)) {
-        if (keysToDecrypt.includes(key)) {
-          result[key] = decryptIfNeeded(data[key]);
-        } else {
-          result[key] = decryptResponseData(data[key]);
-        }
-      }
+  if (typeof data !== 'object') {
+    return data;
+  }
+  const result = {};
+  for (const key of Object.keys(data)) {
+    if (Object.hasOwn(data, key)) {
+      result[key] = DECRYPT_FIELD_KEYS.has(key)
+        ? decryptIfNeeded(data[key])
+        : decryptResponseData(data[key]);
     }
-    return result;
   }
-  return data;
+  return result;
 }
+
+const normalizeEndpoint = (endpoint) => {
+  if (endpoint.startsWith('/auth/login')) return '/vdlogin';
+  if (endpoint.startsWith('/vd')) return endpoint;
+  if (endpoint.startsWith('vd')) return `/${endpoint}`;
+  if (endpoint.startsWith('/')) return `/vd${endpoint.substring(1)}`;
+  return `/vd${endpoint}`;
+};
+
+const buildRequestHeaders = (rawHeaders, body) => {
+  const headers = { ...rawHeaders };
+  const token = getRefreshToken();
+  if (isValidToken(token)) {
+    headers.Authorization = `Bearer ${token.trim()}`;
+  } else {
+    delete headers.Authorization;
+  }
+  const authVal = String(headers.Authorization || '').trim().toLowerCase();
+  if (authVal === 'bearer' || authVal === 'bearer undefined' || authVal === 'bearer null') {
+    delete headers.Authorization;
+  }
+  if (!(body instanceof FormData)) {
+    headers['Content-Type'] = headers['Content-Type'] || 'application/json';
+  }
+  return headers;
+};
+
+const sanitizeRequestBody = (body) => {
+  if (body instanceof FormData || !body || typeof body !== 'string') {
+    return body;
+  }
+  try {
+    const bodyObj = JSON.parse(body);
+    if (bodyObj.token !== undefined) {
+      delete bodyObj.token;
+      return JSON.stringify(bodyObj);
+    }
+  } catch (error) {
+    logger.warn('Failed to parse request JSON body while sanitizing payload:', error);
+  }
+  return body;
+};
+
+const shouldUseCredentialsForUrl = (url) => !url.includes('darpanx.com') && !url.startsWith('/webhook');
+
+const fetchWithCredentialsFallback = async (url, config) => {
+  try {
+    return await fetch(url, config);
+  } catch (fetchErr) {
+    if (config.credentials !== 'include') {
+      throw fetchErr;
+    }
+    try {
+      const fallbackConfig = { ...config };
+      delete fallbackConfig.credentials;
+      return await fetch(url, fallbackConfig);
+    } catch (retryErr) {
+      logger.debug('Credential-less retry failed:', retryErr);
+      throw fetchErr;
+    }
+  }
+};
+
+const throwAuthExpired = (message = 'Session expired. Please login again.') => {
+  clearTokens();
+  const authError = createAuthExpiredError(message);
+  notifyAuthExpired(authError);
+  throw authError;
+};
+
+const refreshOnUnauthorized = async (url, config) => {
+  const baseUrl = getBaseUrl();
+  if (baseUrl.includes('darpanx.com')) {
+    throwAuthExpired();
+  }
+
+  let refreshedResponse;
+  try {
+    const refreshOk = await refreshAuthSession(baseUrl);
+    if (!refreshOk) {
+      throwAuthExpired();
+    }
+    refreshedResponse = await fetch(url, config);
+  } catch (e) {
+    if (e?.code === 'AUTH_EXPIRED') {
+      throw e;
+    }
+    logger.error('Token refresh failed', e);
+    throwAuthExpired();
+  }
+
+  if (refreshedResponse.status === 401) {
+    throwAuthExpired();
+  }
+  return refreshedResponse;
+};
+
+const buildHttpError = async (response, cleanEndpoint) => {
+  const errorData = await response.json().catch(() => ({}));
+  let errMsg = errorData.message || errorData.error || `Request failed with status ${response.status}`;
+  const isClientEndpoint = cleanEndpoint.toLowerCase().includes('client');
+
+  if (STATUS_ERROR_MESSAGES[response.status]) {
+    errMsg = STATUS_ERROR_MESSAGES[response.status];
+  } else if (response.status === 410 && isClientEndpoint) {
+    errMsg = 'Client already exist';
+  } else if (response.status === 433 && isClientEndpoint) {
+    errMsg = 'Phone number already exist';
+  }
+
+  const error = new Error(errMsg);
+  error.status = response.status;
+  error.statusCode = response.status;
+  error.isForbidden = response.status === 403;
+  error.data = errorData;
+  return error;
+};
+
+const isListResponseEndpoint = (cleanEndpoint, optionsBody) => {
+  const urlPath = cleanEndpoint.split('?')[0];
+  let bodyObj = {};
+  if (optionsBody && typeof optionsBody === 'string') {
+    try {
+      bodyObj = JSON.parse(optionsBody);
+    } catch (error) {
+      logger.warn('Failed to parse request options body as JSON:', error);
+    }
+  }
+  return (
+    LIST_URL_SUFFIXES.some((suffix) => urlPath.endsWith(suffix)) ||
+    LIST_URL_SUBSTRINGS.some((sub) => urlPath.includes(sub)) ||
+    LIST_FORM_STEPS.has(bodyObj.formstep) ||
+    LIST_FORM_STEPS.has(bodyObj.formStep)
+  );
+};
+
+const unwrapResponsePayload = (responseData, isList, expectArray) => {
+  const isN8n =
+    responseData.length > 0 &&
+    responseData[0] &&
+    typeof responseData[0] === 'object' &&
+    'json' in responseData[0];
+
+  if (isN8n) {
+    if (responseData.length === 1 && Array.isArray(responseData[0].json)) {
+      return responseData[0].json;
+    }
+    const mapped = responseData.map((item) => item.json);
+    return isList || expectArray ? mapped : mapped[0] || {};
+  }
+
+  if (Array.isArray(responseData)) {
+    return isList || expectArray ? responseData : responseData[0] || {};
+  }
+
+  return responseData;
+};
+
+const parseTranscriptResponse = (text, label) => {
+  try {
+    return text ? JSON.parse(text) : { success: true };
+  } catch (parseErr) {
+    logger.debug(`${label} response was non-JSON text:`, parseErr);
+    return { success: true, message: text };
+  }
+};
+
+const tryTranscriptCandidate = async (candidateUrls, index, requestOptions, formstep, errorMessage, lastError = null) => {
+  if (index >= candidateUrls.length) {
+    throw lastError || new Error(errorMessage);
+  }
+  const targetUrl = candidateUrls[index];
+  try {
+    const fetchConfig = {
+      ...requestOptions,
+      ...(shouldUseCredentialsForUrl(targetUrl) ? { credentials: 'include' } : {})
+    };
+    const response = await fetchWithCredentialsFallback(targetUrl, fetchConfig);
+    if (response.ok) {
+      const responseText = await response.text();
+      return parseTranscriptResponse(responseText, formstep);
+    }
+    logger.warn(`[${formstep}] HTTP ${response.status} from ${targetUrl}, trying next candidate...`);
+    return tryTranscriptCandidate(candidateUrls, index + 1, requestOptions, formstep, errorMessage, lastError);
+  } catch (fetchErr) {
+    logger.warn(`[${formstep}] Network error on ${targetUrl}:`, fetchErr.message);
+    return tryTranscriptCandidate(candidateUrls, index + 1, requestOptions, formstep, errorMessage, fetchErr);
+  }
+};
+
+const sendTranscriptCandidateRequest = async (formstep, payload, errorMessage) => {
+  const user = getCurrentUser();
+  const isSuperAdmin =
+    payload.isSuperAdmin !== undefined
+      ? Boolean(payload.isSuperAdmin)
+      : Boolean(user && (user.role === 'super_admin' || user.role_id === 1));
+  const token = getAccessToken();
+  const bodyObj = { ...payload, formstep };
+  delete bodyObj.formStep;
+  delete bodyObj.isSuperAdmin;
+  if (token) {
+    bodyObj.token = token;
+  }
+
+  const cleanBase = stripTrailingSlashes(getBaseUrl());
+  const candidateUrls = isSuperAdmin
+    ? [
+        `${cleanBase}/vdSuperAdminVideos`,
+        `${cleanBase}/vddashboard/super-admin`,
+        `${cleanBase}/dashboard/super-admin`,
+        `${cleanBase}/vdadminVideos`
+      ]
+    : [`${cleanBase}/vdadminVideos`, `${cleanBase}/adminVideos`];
+
+  const headers = { 'Content-Type': 'application/json' };
+  if (isValidToken(token)) {
+    headers.Authorization = `Bearer ${token.trim()}`;
+  }
+  return tryTranscriptCandidate(
+    candidateUrls,
+    0,
+    { method: 'POST', headers, body: JSON.stringify(bodyObj) },
+    formstep,
+    errorMessage
+  );
+};
 
 // Custom Fetch Wrapper with Auto Token Refresh
 async function request(endpoint, options = {}) {
-  let cleanEndpoint = endpoint;
-  if (cleanEndpoint.startsWith('/auth/login')) {
-    cleanEndpoint = '/vdlogin';
-  } else if (cleanEndpoint.startsWith('/vd')) {
-    // Already has /vd prefix
-  } else if (cleanEndpoint.startsWith('vd')) {
-    cleanEndpoint = '/' + cleanEndpoint;
-  } else if (cleanEndpoint.startsWith('/')) {
-    cleanEndpoint = '/vd' + cleanEndpoint.substring(1);
-  } else {
-    cleanEndpoint = '/vd' + cleanEndpoint;
-  }
+  const cleanEndpoint = normalizeEndpoint(endpoint);
   const url = `${getBaseUrl()}${cleanEndpoint}`;
-  const headers = {
-    ...options.headers,
-  };
-
-  // Attach Authorization Bearer token header: using refreshToken only, not access token
-  const token = getRefreshToken();
-  if (isValidToken(token)) {
-    headers['Authorization'] = `Bearer ${token.trim()}`;
-  } else {
-    delete headers['Authorization'];
-  }
-  if (headers['Authorization']) {
-    const authVal = String(headers['Authorization']).trim();
-    if (
-      authVal === 'Bearer' ||
-      authVal === 'Bearer undefined' ||
-      authVal === 'Bearer null' ||
-      authVal.toLowerCase() === 'bearer undefined' ||
-      authVal.toLowerCase() === 'bearer null'
-    ) {
-      delete headers['Authorization'];
-    }
-  }
-
-  // Set Content-Type only if it's not a FormData (multer handles boundary)
-  if (!(options.body instanceof FormData)) {
-    headers['Content-Type'] = headers['Content-Type'] || 'application/json';
-  }
-
-  const isDarpanx = url.includes('darpanx.com');
-  const isRelativeWebhook = url.startsWith('/webhook');
-  const shouldUseCredentials = !isDarpanx && !isRelativeWebhook; // darpanx.com and dev proxy do not support credentials and reject with CORS error
+  const headers = buildRequestHeaders(options.headers, options.body);
+  const sanitizedBody = sanitizeRequestBody(options.body);
+  const shouldUseCredentials = shouldUseCredentialsForUrl(url);
 
   const config = {
     ...options,
     method: 'POST', // Force POST for all UAT n8n Webhook APIs
     headers,
-    ...(shouldUseCredentials ? { credentials: 'include' } : {}),
+    ...(sanitizedBody !== undefined ? { body: sanitizedBody } : {}),
+    ...(shouldUseCredentials ? { credentials: 'include' } : {})
   };
 
-  // Ensure no token key is ever present in the JSON body payload
-  if (!(config.body instanceof FormData)) {
-    let bodyObj = {};
-    if (config.body && typeof config.body === 'string') {
-      try {
-        bodyObj = JSON.parse(config.body);
-        if (bodyObj.token !== undefined) {
-          delete bodyObj.token;
-          config.body = JSON.stringify(bodyObj);
-        }
-      } catch (e) {}
-    }
-  }
+  let response = await fetchWithCredentialsFallback(url, config);
+  const isLoginRequest = cleanEndpoint.includes('/auth/login') || cleanEndpoint.includes('/vdlogin');
 
-  let response;
-  try {
-    response = await fetch(url, config);
-  } catch (fetchErr) {
-    // If request failed with a CORS error due to credentials: 'include', automatically retry without credentials
-    if (config.credentials === 'include') {
-      try {
-        const fallbackConfig = { ...config };
-        delete fallbackConfig.credentials;
-        response = await fetch(url, fallbackConfig);
-      } catch (retryErr) {
-        throw fetchErr;
-      }
-    } else {
-      throw fetchErr;
-    }
-  }
-
-  // If unauthenticated (401), try to refresh token.
-  // Note: 403 Forbidden indicates an authenticated user lacking permissions for a privileged resource.
-  if (response.status === 401) {
-    try {
-      const baseUrl = getBaseUrl();
-      if (!baseUrl.includes('darpanx.com')) {
-        const refreshResponse = await fetch(`${baseUrl}/auth/refresh`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          body: JSON.stringify({}),
-        });
-
-        if (refreshResponse.ok) {
-          response = await fetch(url, config);
-        } else {
-          // Refresh token failed, logout user
-          clearTokens();
-          window.location.hash = '/login';
-        }
-      }
-    } catch (e) {
-      console.error("Token refresh failed", e);
-      clearTokens();
-      window.location.hash = '/login';
-    }
+  // If unauthenticated (401), try to refresh token (skip on login requests).
+  if (response.status === 401 && !isLoginRequest) {
+    response = await refreshOnUnauthorized(url, config);
   }
 
   if (!response.ok) {
-    const errorData = await response.json().catch(() => ({}));
-    let errMsg = errorData.message || errorData.error || `Request failed with status ${response.status}`;
-    if (response.status === 310 || response.status === '310') {
-      errMsg = 'Unable to delete, Active users are online!';
-    } else if (response.status === 421 || response.status === '421') {
-      errMsg = 'Unable to delete client: Active users are currently online.';
-    } else if (response.status === 430 || response.status === '430') {
-      errMsg = 'Your account has been deactivated. Please contact your administrator for assistance.';
-    } else if (response.status === 410 || response.status === '410') {
-      if (cleanEndpoint.toLowerCase().includes('client')) {
-        errMsg = 'Client already exist';
-      }
-    } else if (response.status === 433 || response.status === '433') {
-      if (cleanEndpoint.toLowerCase().includes('client')) {
-        errMsg = 'Phone number already exist';
-      }
-    }
-    const error = new Error(errMsg);
-    error.status = response.status;
-    error.statusCode = response.status;
-    error.isForbidden = response.status === 403;
-    error.data = errorData;
-    throw error;
+    throw await buildHttpError(response, cleanEndpoint);
   }
 
   const responseData = await response.json().catch(() => ({}));
   if (Array.isArray(responseData)) {
-    // Determine if the URL or formStep/payload indicates a list
-    const urlPath = cleanEndpoint.split('?')[0];
-    let bodyObj = {};
-    if (options.body && typeof options.body === 'string') {
-      try {
-        bodyObj = JSON.parse(options.body);
-      } catch (e) {}
-    }
-    
-    const isList = 
-      urlPath.endsWith('/vdUser') ||
-      urlPath.endsWith('/admins') ||
-      urlPath.endsWith('/users') ||
-      urlPath.endsWith('/adminUsers') ||
-      urlPath.includes('/vdadminUsers') ||
-      urlPath.endsWith('/adminVideos') ||
-      urlPath.includes('/vdadminVideos') ||
-      urlPath.includes('/vd_drafts') ||
-      urlPath.includes('/vdDrafts') ||
-      bodyObj.formstep === 'getCourseDraft' ||
-      bodyObj.formStep === 'getCourseDraft' ||
-      urlPath.endsWith('/categories') ||
-      urlPath.endsWith('/videos') ||
-      urlPath.endsWith('/notifications') ||
-      urlPath.endsWith('/subscriptions') ||
-      urlPath.endsWith('/plans') ||
-      urlPath.includes('/history') ||
-      urlPath.includes('/favorites') ||
-      urlPath.includes('/transactions') ||
-      urlPath.includes('/reports') ||
-      urlPath.includes('/admin-logs') ||
-      urlPath.includes('/monitoring') ||
-      urlPath.includes('analytics') ||
-      bodyObj.formStep === 'getAllAdmins' ||
-      bodyObj.formstep === 'getAllAdmins' ||
-      bodyObj.formStep === 'getMyUsers' ||
-      bodyObj.formStep === 'blockedUsers' ||
-      bodyObj.formStep === 'getUserLogs' ||
-      bodyObj.formStep === 'getAllVideos' ||
-      bodyObj.formstep === 'getAllVideos' ||
-      bodyObj.formStep === 'getAssignedVideos' ||
-      bodyObj.formStep === 'getMyVideos' ||
-      bodyObj.formstep === 'getAssignedVideos' ||
-      bodyObj.formstep === 'getMyVideos' ||
-      bodyObj.formStep === 'getAssignedCourse' ||
-      bodyObj.formStep === 'getMyCourse' ||
-      bodyObj.formstep === 'getAssignedCourse' ||
-      bodyObj.formstep === 'getMyCourse' ||
-      bodyObj.formStep === 'getCategories' ||
-      bodyObj.formStep === 'getVisibilities' ||
-      bodyObj.formStep === 'analytics' ||
-      bodyObj.formStep === 'getAdmin' ||
-      bodyObj.formStep === 'getAdmins' ||
-      bodyObj.formstep === 'GetAdmins' ||
-      bodyObj.formStep === 'GetAdmins' ||
-      bodyObj.formstep === 'getAdminSA' ||
-      bodyObj.formStep === 'getAdminSA' ||
-      bodyObj.formstep === 'GetAdminSA' ||
-      bodyObj.formStep === 'GetAdminSA' ||
-      bodyObj.formstep === 'getAllCourses' ||
-      bodyObj.formStep === 'getAllCourses' ||
-      bodyObj.formstep === 'users_all' ||
-      bodyObj.formstep === 'users_logs' ||
-      bodyObj.formstep === 'users_blocked' ||
-      bodyObj.formstep === 'getAllVidoes' ||
-      bodyObj.formstep === 'getCategories' ||
-      bodyObj.formstep === 'getSubCategory' ||
-      bodyObj.formStep === 'getSubCategory' ||
-      bodyObj.formstep === 'getSubCategories' ||
-      bodyObj.formStep === 'getSubCategories' ||
-      bodyObj.formstep === 'subcategory' ||
-      bodyObj.formStep === 'subcategory' ||
-      bodyObj.formstep === 'analytics' ||
-      bodyObj.formstep === 'levels' ||
-      bodyObj.formstep === 'getGender' ||
-      bodyObj.formStep === 'getGender' ||
-      bodyObj.formstep === 'getStates' ||
-      bodyObj.formStep === 'getStates' ||
-      bodyObj.formstep === 'getCity' ||
-      bodyObj.formStep === 'getCity' ||
-      bodyObj.formstep === 'getAthorAdmins' ||
-      bodyObj.formStep === 'getAthorAdmins' ||
-      bodyObj.formstep === 'getAuthorAdmins' ||
-      bodyObj.formStep === 'getAuthorAdmins' ||
-      bodyObj.formstep === 'getAuthorAdmin' ||
-      bodyObj.formStep === 'getAuthorAdmin' ||
-      bodyObj.formstep === 'GetAuthorAdmin' ||
-      bodyObj.formStep === 'GetAuthorAdmin' ||
-      bodyObj.formstep === 'authorAdmin' ||
-      bodyObj.formStep === 'authorAdmin' ||
-      bodyObj.formstep === 'getClientAdmin' ||
-      bodyObj.formStep === 'getClientAdmin' ||
-      bodyObj.formstep === 'GetClientAdmin' ||
-      bodyObj.formStep === 'GetClientAdmin' ||
-      bodyObj.formStep === 'list';
-
-    const isN8n = responseData.length > 0 && responseData[0] && typeof responseData[0] === 'object' && 'json' in responseData[0];
-    let result;
-    if (isN8n) {
-      // Check if it's a single item containing an array: [{ json: [...] }]
-      if (responseData.length === 1 && Array.isArray(responseData[0].json)) {
-        result = responseData[0].json;
-      } else {
-        const mapped = responseData.map(item => item.json);
-        if (isList || (options && options.expectArray)) {
-          result = mapped;
-        } else {
-          result = mapped[0] || {};
-        }
-      }
-    } else {
-      // Standard array or object (like from mock server or flat UAT webhook responses)
-      if (Array.isArray(responseData)) {
-        if (isList || (options && options.expectArray)) {
-          result = responseData;
-        } else {
-          result = responseData[0] || {};
-        }
-      } else {
-        result = responseData;
-      }
-    }
+    const isList = isListResponseEndpoint(cleanEndpoint, options.body);
+    const result = unwrapResponsePayload(responseData, isList, options?.expectArray);
     return decryptResponseData(result);
   }
   return decryptResponseData(responseData);
@@ -708,8 +984,8 @@ export const getDeviceDetails = () => {
   }
 
   let deviceModel = nav.platform || 'Unknown';
-  const match = ua.match(/\(([^)]+)\)/);
-  if (match && match[1]) {
+  const match = /\(([^()]+)\)/.exec(ua);
+  if (match?.[1]) {
     deviceModel = match[1];
   }
 
@@ -743,15 +1019,103 @@ export const getDeviceDetails = () => {
 };
 
 // API Endpoints
+const createLogoutTimeout = (timeoutMs, controller) => {
+  let timerId = null;
+  const promise = new Promise((_, reject) => {
+    timerId = setTimeout(() => {
+      if (controller && typeof controller.abort === 'function') {
+        controller.abort();
+      }
+      reject(new Error(`Logout request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+  return {
+    promise,
+    cancel: () => {
+      if (timerId) clearTimeout(timerId);
+    }
+  };
+};
+
+/**
+ * Awaits server-side logout/cookie revocation (bounded by timeoutMs) BEFORE clearing local tokens.
+ * Logs and displays a toast error if the server logout fails or times out.
+ */
+export const performServerLogout = async ({
+  timeoutMs = LOGOUT_TIMEOUT_MS,
+  logoutType = 1,
+  deviceDetails = null
+} = {}) => {
+  const baseUrl = getBaseUrl();
+  const activeToken = getAccessToken();
+  const resolvedToken = activeToken || getRefreshToken();
+  const details = deviceDetails || getDeviceDetails();
+  let serverLogoutSucceeded = true;
+
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timeoutControl = createLogoutTimeout(timeoutMs, controller);
+
+  try {
+    const logoutPayload = JSON.stringify({
+      formStep: 'logout',
+      logout_type: logoutType,
+      device_type: details.device_type,
+      device_model: details.device_model,
+      brand: details.brand,
+      device_info: details.device_info
+    });
+
+    let serverRequest = null;
+    if (baseUrl && !baseUrl.includes('darpanx.com')) {
+      const headers = { 'Content-Type': 'application/json' };
+      if (isValidToken(resolvedToken)) {
+        headers.Authorization = `Bearer ${resolvedToken.trim()}`;
+      }
+      serverRequest = fetch(`${baseUrl}/auth/logout`, {
+        method: 'POST',
+        headers,
+        credentials: 'include',
+        ...(controller ? { signal: controller.signal } : {}),
+        body: logoutPayload
+      }).then((res) => {
+        if (res && res.ok === false) {
+          throw new Error(`Logout failed with status ${res.status}`);
+        }
+        return res;
+      });
+    } else if (isValidToken(activeToken)) {
+      serverRequest = request('/logout', {
+        method: 'POST',
+        body: logoutPayload
+      });
+    }
+
+    if (serverRequest) {
+      await Promise.race([serverRequest, timeoutControl.promise]);
+    }
+  } catch (error) {
+    serverLogoutSucceeded = false;
+    logger.error('Server logout failed:', error);
+    toast.error('Unable to complete server logout. Please check your connection.');
+  } finally {
+    timeoutControl.cancel();
+    clearTokens();
+  }
+
+  return { success: serverLogoutSucceeded };
+};
+
 export const api = {
   auth: {
-    login: (email, password) => {
+    login: async (email, password) => {
       const deviceDetails = getDeviceDetails();
+      const encryptedEmail = encryptPayload(email);
+      const encryptedPassword = encryptPayload(password);
       return request('/auth/login', {
         method: 'POST',
         body: JSON.stringify({ 
-          email: encryptPayload(email), 
-          password: encryptPayload(password),
+          email: encryptedEmail, 
+          password: encryptedPassword,
           portal_type: 'admin',
           device_type: deviceDetails.device_type,
           device_model: deviceDetails.device_model,
@@ -805,6 +1169,30 @@ export const api = {
         body: JSON.stringify({ oldPassword, newPassword }),
       });
     },
+    forgotPassword: (email) => {
+      return request('/auth/forgot-password', {
+        method: 'POST',
+        body: JSON.stringify({
+          email,
+          formstep: 'forgotPassword',
+          portal_type: 'admin',
+        }),
+      });
+    },
+    resetPassword: async (email, resetToken, newPassword) => {
+      const encryptedPassword = encryptPayload(newPassword);
+      return request('/auth/reset-password', {
+        method: 'POST',
+        body: JSON.stringify({
+          email,
+          resetToken,
+          password: encryptedPassword,
+          newPassword: encryptedPassword,
+          formstep: 'vdresetPassword',
+          portal_type: 'admin',
+        }),
+      });
+    },
     getProfile: () => request('/auth/profile'),
     updateProfile: (formData) => {
       return request('/auth/profile', {
@@ -812,25 +1200,11 @@ export const api = {
         body: formData, // FormData contains name, mobile, and optional avatar file
       });
     },
-    logout: (logoutType = 1) => {
-      const activeToken = getAccessToken();
-      const deviceDetails = getDeviceDetails();
-      if (activeToken) {
-        request('/logout', {
-          method: 'POST',
-          body: JSON.stringify({ 
-            formStep: 'logout', 
-            logout_type: logoutType,
-            device_type: deviceDetails.device_type,
-            device_model: deviceDetails.device_model,
-            brand: deviceDetails.brand,
-            device_info: deviceDetails.device_info
-          })
-        }).catch(err => console.error("Backend logout error", err));
-      }
-      clearTokens();
-      return Promise.resolve();
-    }
+    logout: (logoutType = 1) =>
+      performServerLogout({
+        logoutType,
+        deviceDetails: getDeviceDetails()
+      })
   },
   dashboard: {
     getSuperAdmin: (formstep = 'overview', payload = {}) => {
@@ -1139,7 +1513,7 @@ export const api = {
     },
     list: (params = {}) => {
       const user = getCurrentUser();
-      const isSuperAdmin = user && user.role === 'super_admin';
+      const isSuperAdmin = user?.role === 'super_admin';
       const payload = typeof params === 'object' ? { ...params } : { client_id: params };
       delete payload.admin_id;
 
@@ -1201,7 +1575,7 @@ export const api = {
     },
     assignCourse: (data = {}) => {
       const payload = typeof data === 'object' ? data : {};
-      const vs = payload.video_source !== undefined ? payload.video_source : (payload.videoSource !== undefined ? payload.videoSource : payload.course_source);
+      const vs = payload.video_source ?? payload.videoSource ?? payload.course_source;
       return request('/vdadmins', {
         method: 'POST',
         body: JSON.stringify({ 
@@ -1445,8 +1819,7 @@ export const api = {
   },
   videos: {
     list: (params = {}) => {
-      const user = getCurrentUser();
-      const isSuperAdmin = user && user.role === 'super_admin';
+      const isSuperAdmin = getCurrentUser()?.role === 'super_admin';
       if (isSuperAdmin) {
         const payload = {};
         if (params && (params.adminId !== undefined || params.client_id !== undefined)) {
@@ -1454,27 +1827,26 @@ export const api = {
         }
         return request('/dashboard/super-admin', {
           method: 'POST',
-          body: JSON.stringify({ formstep: "getAllVidoes", ...payload }),
+          body: JSON.stringify({ formstep: 'getAllVidoes', ...payload }),
           expectArray: true
         });
       }
-      const payload = { formstep: "getAllVideos" };
-      if (params && params.adminId) {
+      const payload = { formstep: 'getAllVideos' };
+      if (params?.adminId) {
         payload.client_id = params.adminId;
         payload.admin_id = params.adminId;
         payload.assigned_admin = params.adminId;
       }
       return request('/vdadminVideos', {
         method: 'POST',
-        body: JSON.stringify(payload),
+        body: JSON.stringify(payload)
       });
     },
     getAssignedVideos: (params = {}) => {
-      const user = getCurrentUser();
-      const isSuperAdmin = user && user.role === 'super_admin';
+      const isSuperAdmin = getCurrentUser()?.role === 'super_admin';
       const endpoint = isSuperAdmin ? '/dashboard/super-admin' : '/vdadminVideos';
-      const payload = { formstep: "getAssignedVideos" };
-      if (params && params.adminId) {
+      const payload = { formstep: 'getAssignedVideos' };
+      if (params?.adminId) {
         payload.client_id = params.adminId;
         payload.admin_id = params.adminId;
         payload.assigned_admin = params.adminId;
@@ -1486,11 +1858,10 @@ export const api = {
       });
     },
     getMyVideos: (params = {}) => {
-      const user = getCurrentUser();
-      const isSuperAdmin = user && user.role === 'super_admin';
+      const isSuperAdmin = getCurrentUser()?.role === 'super_admin';
       const endpoint = isSuperAdmin ? '/dashboard/super-admin' : '/vdadminVideos';
-      const payload = { formstep: "getMyVideos" };
-      if (params && params.adminId) {
+      const payload = { formstep: 'getMyVideos' };
+      if (params?.adminId) {
         payload.client_id = params.adminId;
         payload.admin_id = params.adminId;
         payload.assigned_admin = params.adminId;
@@ -1502,11 +1873,10 @@ export const api = {
       });
     },
     getAssignedCourse: (params = {}) => {
-      const user = getCurrentUser();
-      const isSuperAdmin = user && user.role === 'super_admin';
+      const isSuperAdmin = getCurrentUser()?.role === 'super_admin';
       const endpoint = isSuperAdmin ? '/dashboard/super-admin' : '/vdadminVideos';
-      const payload = { formstep: "getAssignedCourse" };
-      if (params && params.adminId) {
+      const payload = { formstep: 'getAssignedCourse' };
+      if (params?.adminId) {
         payload.client_id = params.adminId;
         payload.admin_id = params.adminId;
         payload.assigned_admin = params.adminId;
@@ -1518,11 +1888,10 @@ export const api = {
       });
     },
     getMyCourse: (params = {}) => {
-      const user = getCurrentUser();
-      const isSuperAdmin = user && user.role === 'super_admin';
+      const isSuperAdmin = getCurrentUser()?.role === 'super_admin';
       const endpoint = isSuperAdmin ? '/dashboard/super-admin' : '/vdadminVideos';
-      const payload = { formstep: "getMyCourse" };
-      if (params && params.adminId) {
+      const payload = { formstep: 'getMyCourse' };
+      if (params?.adminId) {
         payload.client_id = params.adminId;
         payload.admin_id = params.adminId;
         payload.assigned_admin = params.adminId;
@@ -1533,27 +1902,25 @@ export const api = {
         expectArray: true
       });
     },
-    getAuthorAdmins: (params = {}) => {
-      const user = getCurrentUser();
-      const isSuperAdmin = user && user.role === 'super_admin';
+    getAuthorAdmins: () => {
+      const isSuperAdmin = getCurrentUser()?.role === 'super_admin';
       const endpoint = isSuperAdmin ? '/dashboard/super-admin' : '/vdadminVideos';
       return request(endpoint, {
         method: 'POST',
         body: JSON.stringify({
-          formstep: "getAthorAdmins"
+          formstep: 'getAthorAdmins'
         }),
         expectArray: true
       });
     },
     // Backward compatibility alias for legacy typo getAthorAdmins
-    getAthorAdmins: (params = {}) => {
-      const user = getCurrentUser();
-      const isSuperAdmin = user && user.role === 'super_admin';
+    getAthorAdmins: () => {
+      const isSuperAdmin = getCurrentUser()?.role === 'super_admin';
       const endpoint = isSuperAdmin ? '/dashboard/super-admin' : '/vdadminVideos';
       return request(endpoint, {
         method: 'POST',
         body: JSON.stringify({
-          formstep: "getAthorAdmins"
+          formstep: 'getAthorAdmins'
         }),
         expectArray: true
       });
@@ -1642,27 +2009,23 @@ export const api = {
       });
     },
     getAdmins: () => {
-      const user = getCurrentUser();
-      const isSuperAdmin = user && user.role === 'super_admin';
+      const isSuperAdmin = getCurrentUser()?.role === 'super_admin';
       const endpoint = isSuperAdmin ? '/SuperAdminVideos' : '/adminVideos';
       return request(endpoint, {
         method: 'POST',
         body: JSON.stringify({
-          formStep: "getAdmins"
+          formStep: 'getAdmins'
         }),
         expectArray: true
       });
     },
     registerVideo: async (payload) => {
-      const user = getCurrentUser();
-      const isSuperAdmin = user && user.role === 'super_admin';
-      const cleanBase = (getBaseUrl() || '').trim().replace(/\/+$/, '');
+      const isSuperAdmin = getCurrentUser()?.role === 'super_admin';
+      const cleanBase = stripTrailingSlashes(getBaseUrl());
       const endpoint = isSuperAdmin ? 'vdSuperAdminVideos' : 'vdadminVideos';
       const url = `${cleanBase}/${endpoint}`;
       const token = getRefreshToken();
-      const bodyObj = { ...payload };
-      const step = bodyObj.formstep || bodyObj.formStep || 'uploadVideo';
-      bodyObj.formstep = step;
+      const bodyObj = { ...payload, formstep: payload?.formstep || payload?.formStep || 'uploadVideo' };
       delete bodyObj.formStep;
       delete bodyObj.adminId;
       delete bodyObj.admin_id;
@@ -1671,33 +2034,17 @@ export const api = {
       if (token) {
         bodyObj.token = token;
       }
-      const isDarpanx = url.includes('darpanx.com');
-      const isRelativeWebhook = url.startsWith('/webhook');
-      const shouldUseCredentials = !isDarpanx && !isRelativeWebhook;
-      const headers = {
-        'Content-Type': 'application/json',
-      };
+      const headers = { 'Content-Type': 'application/json' };
       if (isValidToken(token)) {
-        headers['Authorization'] = `Bearer ${token.trim()}`;
+        headers.Authorization = `Bearer ${token.trim()}`;
       }
       const fetchConfig = {
         method: 'POST',
         headers,
         body: JSON.stringify(bodyObj),
-        ...(shouldUseCredentials ? { credentials: 'include' } : {})
+        ...(shouldUseCredentialsForUrl(url) ? { credentials: 'include' } : {})
       };
-      let response;
-      try {
-        response = await fetch(url, fetchConfig);
-      } catch (fetchErr) {
-        if (fetchConfig.credentials === 'include') {
-          const fallbackConfig = { ...fetchConfig };
-          delete fallbackConfig.credentials;
-          response = await fetch(url, fallbackConfig);
-        } else {
-          throw fetchErr;
-        }
-      }
+      const response = await fetchWithCredentialsFallback(url, fetchConfig);
       if (!response.ok) {
         throw new Error(`Failed to register video metadata: ${response.status}`);
       }
@@ -1706,11 +2053,12 @@ export const api = {
         let parsed = text ? JSON.parse(text) : { success: true };
         if (Array.isArray(parsed) && parsed.length > 0) {
           parsed = parsed[0]?.json || parsed[0];
-        } else if (parsed && parsed.json) {
+        } else if (parsed?.json) {
           parsed = parsed.json;
         }
         return decryptResponseData(parsed);
       } catch (parseErr) {
+        logger.debug('registerVideo response was non-JSON text:', parseErr);
         return { success: true, message: text };
       }
     },
@@ -1722,160 +2070,21 @@ export const api = {
       });
     },
 
-    updateTranscript: async (payload) => {
-      const user = getCurrentUser();
-      const isSuperAdmin = (payload.isSuperAdmin !== undefined)
-        ? Boolean(payload.isSuperAdmin)
-        : Boolean(user && (user.role === 'super_admin' || user.role_id === 1));
-      const token = getAccessToken();
-      const bodyObj = { ...payload };
-      bodyObj.formstep = 'transcript';
-      delete bodyObj.formStep;
-      delete bodyObj.isSuperAdmin;
-      if (token) {
-        bodyObj.token = token;
-      }
-      const cleanBase = (getBaseUrl() || '').trim().replace(/\/+$/, '');
-      const candidateUrls = isSuperAdmin
-        ? [
-            `${cleanBase}/vdSuperAdminVideos`,
-            `${cleanBase}/vddashboard/super-admin`,
-            `${cleanBase}/dashboard/super-admin`,
-            `${cleanBase}/vdadminVideos`
-          ]
-        : [
-            `${cleanBase}/vdadminVideos`,
-            `${cleanBase}/adminVideos`
-          ];
+    updateTranscript: (payload) =>
+      sendTranscriptCandidateRequest('transcript', payload, 'Failed to update transcript'),
 
-      let lastError = null;
-      for (const targetUrl of candidateUrls) {
-        try {
-          const isDarpanx = targetUrl.includes('darpanx.com');
-          const isRelativeWebhook = targetUrl.startsWith('/webhook');
-          const shouldUseCredentials = !isDarpanx && !isRelativeWebhook;
-          const headers = {
-            'Content-Type': 'application/json',
-          };
-          if (isValidToken(token)) {
-            headers['Authorization'] = `Bearer ${token.trim()}`;
-          }
-          const fetchConfig = {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(bodyObj),
-            ...(shouldUseCredentials ? { credentials: 'include' } : {})
-          };
-          let response;
-          try {
-            response = await fetch(targetUrl, fetchConfig);
-          } catch (e) {
-            if (fetchConfig.credentials === 'include') {
-              const fallbackConfig = { ...fetchConfig };
-              delete fallbackConfig.credentials;
-              response = await fetch(targetUrl, fallbackConfig);
-            } else {
-              throw e;
-            }
-          }
-          if (response.ok) {
-            const text = await response.text();
-            try {
-              return text ? JSON.parse(text) : { success: true };
-            } catch (parseErr) {
-              return { success: true, message: text };
-            }
-          }
-        } catch (fetchErr) {
-          lastError = fetchErr;
-        }
-      }
-      throw lastError || new Error(`Failed to update transcript`);
-    },
-
-    updateTranscriptCourse: async (payload) => {
-      const user = getCurrentUser();
-      const isSuperAdmin = (payload.isSuperAdmin !== undefined)
-        ? Boolean(payload.isSuperAdmin)
-        : Boolean(user && (user.role === 'super_admin' || user.role_id === 1));
-      const token = getAccessToken();
-      const bodyObj = { ...payload };
-      bodyObj.formstep = 'transcriptCourse';
-      delete bodyObj.formStep;
-      delete bodyObj.isSuperAdmin;
-      if (token) {
-        bodyObj.token = token;
-      }
-
-      const cleanBase = (getBaseUrl() || '').trim().replace(/\/+$/, '');
-      const candidateUrls = isSuperAdmin
-        ? [
-            `${cleanBase}/vdSuperAdminVideos`,
-            `${cleanBase}/vddashboard/super-admin`,
-            `${cleanBase}/dashboard/super-admin`,
-            `${cleanBase}/vdadminVideos`
-          ]
-        : [
-            `${cleanBase}/vdadminVideos`,
-            `${cleanBase}/adminVideos`
-          ];
-
-      let lastError = null;
-      for (const targetUrl of candidateUrls) {
-        try {
-          logger.debug(`[updateTranscriptCourse] Calling ${targetUrl} with formstep=transcriptCourse...`);
-          const isDarpanx = targetUrl.includes('darpanx.com');
-          const isRelativeWebhook = targetUrl.startsWith('/webhook');
-          const shouldUseCredentials = !isDarpanx && !isRelativeWebhook;
-          const headers = {
-            'Content-Type': 'application/json',
-          };
-          if (isValidToken(token)) {
-            headers['Authorization'] = `Bearer ${token.trim()}`;
-          }
-          const fetchConfig = {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(bodyObj),
-            ...(shouldUseCredentials ? { credentials: 'include' } : {})
-          };
-          let response;
-          try {
-            response = await fetch(targetUrl, fetchConfig);
-          } catch (e) {
-            if (fetchConfig.credentials === 'include') {
-              const fallbackConfig = { ...fetchConfig };
-              delete fallbackConfig.credentials;
-              response = await fetch(targetUrl, fallbackConfig);
-            } else {
-              throw e;
-            }
-          }
-          if (response.ok) {
-            const text = await response.text();
-            try {
-              return text ? JSON.parse(text) : { success: true };
-            } catch (parseErr) {
-              return { success: true, message: text };
-            }
-          } else {
-            logger.warn(`[updateTranscriptCourse] HTTP ${response.status} from ${targetUrl}, trying next candidate...`);
-          }
-        } catch (fetchErr) {
-          logger.warn(`[updateTranscriptCourse] Network error on ${targetUrl}:`, fetchErr.message);
-          lastError = fetchErr;
-        }
-      }
-
-      throw lastError || new Error(`Failed to update course transcript across all candidate endpoints`);
-    },
+    updateTranscriptCourse: (payload) =>
+      sendTranscriptCandidateRequest(
+        'transcriptCourse',
+        payload,
+        'Failed to update course transcript across all candidate endpoints'
+      ),
 
     uploadCourse: (payload) => {
-      const user = getCurrentUser();
-      const isSuperAdmin = user && user.role === 'super_admin';
+      const isSuperAdmin = getCurrentUser()?.role === 'super_admin';
       const endpoint = isSuperAdmin ? '/SuperAdminVideos' : '/adminVideos';
       const bodyObj = { ...payload };
-      const step = bodyObj.formstep || (isSuperAdmin ? "uploadCourse" : "UploadCouse");
+      const step = bodyObj.formstep || (isSuperAdmin ? 'uploadCourse' : 'UploadCouse');
       bodyObj.formstep = step;
       delete bodyObj.formStep;
       delete bodyObj.adminId;
@@ -1893,8 +2102,7 @@ export const api = {
     },
 
     listCourses: (adminId = null) => {
-      const user = getCurrentUser();
-      const isSuperAdmin = user && user.role === 'super_admin';
+      const isSuperAdmin = getCurrentUser()?.role === 'super_admin';
       if (isSuperAdmin) {
         const payload = { formstep: "getAllCourses" };
         if (adminId) {
@@ -2036,7 +2244,7 @@ export const api = {
         payload.author_id = userIdVal;
         payload.id = userIdVal;
       }
-      if (user && user.role) {
+      if (user?.role) {
         payload.role = user.role;
         payload.user_role = user.role;
       }
@@ -2117,7 +2325,8 @@ export const api = {
       if (params.admin) query.append('admin', params.admin);
       if (params.actionType) query.append('actionType', params.actionType);
       const queryString = query.toString();
-      return request(`/admin-logs${queryString ? `?${queryString}` : ''}`);
+      const querySuffix = queryString ? `?${queryString}` : '';
+      return request(`/admin-logs${querySuffix}`);
     }
   },
   subscriptions: {

@@ -1,5 +1,6 @@
-import React, { useState, useEffect } from 'react';
-import { HashRouter as Router, Routes, Route, Navigate, useLocation, Link } from 'react-router-dom';
+import React, { useState, useEffect, useRef } from 'react';
+import { HashRouter as Router, Routes, Route, Navigate, useLocation, useNavigate, Link } from 'react-router-dom';
+import { isLearnerRole, normalizeRole as normalizeSharedRole } from '@xlurn/shared/roles';
 import Navigation from './components/Navigation';
 import Sidebar from './components/Sidebar';
 import Login from './pages/Login';
@@ -22,7 +23,9 @@ import { LanguageProvider } from './context/LanguageContext';
 import { ThemeCustomizerProvider, useThemeCustomizer } from './context/ThemeCustomizerContext';
 import { ToastProvider } from './context/ToastContext';
 import { ThemeCustomizerDrawer, ScreenIdChip } from './components/AppearanceCustomizer';
-import { validateApiConfiguration } from './utils/apiUrl';
+import { validateApiConfiguration, getApiConfigurationError } from './utils/apiUrl';
+import { onAuthExpired, parseActivityTimestamp, SESSION_TTL_MS } from './services/api';
+import logger from './utils/logger';
 
 // Clean up any legacy password storage, insecure server overrides, or invalid tokens on application startup
 try {
@@ -40,19 +43,26 @@ try {
   }
   localStorage.removeItem('rememberedPassword');
   sessionStorage.removeItem('rememberedPassword');
-} catch (e) {}
+} catch (error) {
+  logger.error('Failed to clean up startup browser storage:', error);
+}
 
 // Validate API configuration on application startup
 try {
   validateApiConfiguration();
 } catch (e) {
-  console.error('API configuration validation failed:', e.message);
+  logger.error('API configuration validation failed:', e.message);
 }
+
+const extractSsoQueryString = (hashVal, searchVal) => {
+  if (hashVal.includes('?')) return hashVal.split('?')[1];
+  return searchVal ? searchVal.substring(1) : '';
+};
 
 // Check for cross-portal SSO token handoff (e.g. redirected from Admin Portal)
 try {
   const hash = window.location.hash || '';
-  const queryPart = hash.includes('?') ? hash.split('?')[1] : (window.location.search ? window.location.search.substring(1) : '');
+  const queryPart = extractSsoQueryString(hash, window.location.search);
   const ssoParams = new URLSearchParams(queryPart);
   const ssoToken = ssoParams.get('sso_token');
   const ssoRefreshToken = ssoParams.get('sso_refresh_token') || ssoToken;
@@ -98,18 +108,52 @@ const RoleRoute = ({ children, allowedRoles }) => {
   if (!isAuthenticated || !user) {
     return <Navigate to="/login" replace />;
   }
-  const currentRole = String(role || user.role || '').toLowerCase();
-  const normalizedAllowed = (allowedRoles || []).map(r => String(r).toLowerCase());
-  const isMatch = normalizedAllowed.includes(currentRole) || 
-    (normalizedAllowed.includes('user') && (currentRole === 'user' || currentRole === 'student' || currentRole === 'end_user' || currentRole === 'learner' || currentRole === '3'));
+  const currentRole = normalizeSharedRole(role || user);
+  const normalizedAllowed = (allowedRoles || []).map((r) => normalizeSharedRole(r));
+  const isMatch = normalizedAllowed.includes(currentRole);
   if (!isMatch) {
     return <Navigate to="/" replace />;
   }
   return children;
 };
 
+export const AuthExpiredRedirectHandler = ({ isAuthPage = false }) => {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const { syncAuth } = useAuth();
+  const isRedirectingRef = useRef(false);
+
+  useEffect(() => {
+    if (!isAuthPage && location.pathname !== '/login') {
+      isRedirectingRef.current = false;
+    }
+  }, [isAuthPage, location.pathname]);
+
+  useEffect(() => {
+    return onAuthExpired((error) => {
+      if (error?.code === 'AUTH_EXPIRED') {
+        if (isAuthPage || location.pathname === '/login' || isRedirectingRef.current) {
+          return;
+        }
+        isRedirectingRef.current = true;
+        try {
+          sessionStorage.setItem('sessionExpired', 'true');
+        } catch (storageErr) {
+          logger.warn('Failed to flag sessionExpired in storage:', storageErr);
+        }
+        if (typeof syncAuth === 'function') {
+          syncAuth();
+        }
+        navigate(error.redirect || '/login', { replace: true });
+      }
+    });
+  }, [isAuthPage, location.pathname, navigate, syncAuth]);
+
+  return null;
+};
+
 // Sub-component to manage navigation rendering based on route
-const AppLayout = ({ theme, setTheme }) => {
+export const AppLayout = ({ theme, setTheme }) => {
   const location = useLocation();
   const { user, isAuthenticated, isLearner, logout, isLoading } = useAuth();
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
@@ -124,7 +168,7 @@ const AppLayout = ({ theme, setTheme }) => {
       const currentHash = window.location.hash || '';
       const isPublic = currentHash.includes('/login') || currentHash.includes('/signup') || currentHash.includes('/forgot-password') || currentHash.includes('/reset-password') || currentHash.includes('/faq') || currentHash.includes('/privacy') || currentHash.includes('/terms');
       if (!isPublic && (!isAuthenticated || !user)) {
-        logout();
+        void logout();
       }
     };
     window.addEventListener('popstate', handleNavigationSecurity);
@@ -135,33 +179,57 @@ const AppLayout = ({ theme, setTheme }) => {
     };
   }, [isAuthenticated, user, logout]);
 
-  useEffect(() => {
-    if (!user || isAuthPage) return;
+  const activeUserKey = user?.id || user?.email || '';
+  const hasActiveUser = Boolean(user);
 
-    const INACTIVITY_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour in milliseconds
+  useEffect(() => {
+    if (!hasActiveUser || isAuthPage) return;
+
+    const INACTIVITY_TIMEOUT_MS = SESSION_TTL_MS;
+    const ACTIVITY_SYNC_INTERVAL_MS = 30 * 1000; // Limit cross-tab localStorage sync to once every 30s
     let timeoutId = null;
+    let lastStorageWrite = 0;
 
     const checkAndPerformAutoLogout = async () => {
-      const lastActivity = parseInt(localStorage.getItem('lastUserActivity') || '0', 10);
-      if (!lastActivity) {
-        localStorage.setItem('lastUserActivity', Date.now().toString());
+      const now = Date.now();
+      const rawLastActivity = localStorage.getItem('lastUserActivity');
+      if (rawLastActivity === null) {
+        try {
+          localStorage.setItem('lastUserActivity', now.toString());
+          lastStorageWrite = now;
+        } catch (error) {
+          logger.warn('Failed to persist lastUserActivity in localStorage:', error);
+        }
         timeoutId = setTimeout(checkAndPerformAutoLogout, INACTIVITY_TIMEOUT_MS);
         return;
       }
-      const timeSinceLastActivity = Date.now() - lastActivity;
+      const lastActivity = parseActivityTimestamp(rawLastActivity, { now });
+      if (lastActivity === null) {
+        sessionStorage.setItem('inactivityLoggedOut', 'true');
+        await logout(2);
+        return;
+      }
+      const timeSinceLastActivity = Math.max(0, now - lastActivity);
 
       if (timeSinceLastActivity >= INACTIVITY_TIMEOUT_MS) {
         sessionStorage.setItem('inactivityLoggedOut', 'true');
         await logout(2);
       } else {
-        const remainingTime = INACTIVITY_TIMEOUT_MS - timeSinceLastActivity;
+        const remainingTime = Math.min(INACTIVITY_TIMEOUT_MS, INACTIVITY_TIMEOUT_MS - timeSinceLastActivity);
         timeoutId = setTimeout(checkAndPerformAutoLogout, remainingTime);
       }
     };
 
     const resetTimer = () => {
       const now = Date.now();
-      localStorage.setItem('lastUserActivity', now.toString());
+      if (now - lastStorageWrite >= ACTIVITY_SYNC_INTERVAL_MS) {
+        try {
+          localStorage.setItem('lastUserActivity', now.toString());
+          lastStorageWrite = now;
+        } catch (error) {
+          logger.warn('Failed to update lastUserActivity in localStorage:', error);
+        }
+      }
 
       if (timeoutId) clearTimeout(timeoutId);
       timeoutId = setTimeout(checkAndPerformAutoLogout, INACTIVITY_TIMEOUT_MS);
@@ -170,8 +238,23 @@ const AppLayout = ({ theme, setTheme }) => {
     const handleStorageChange = (e) => {
       if (e.key === 'lastUserActivity') {
         if (timeoutId) clearTimeout(timeoutId);
-        const lastActivity = parseInt(e.newValue || '0', 10);
-        const remainingTime = INACTIVITY_TIMEOUT_MS - (Date.now() - lastActivity);
+        if (e.newValue === null) {
+          sessionStorage.setItem('inactivityLoggedOut', 'true');
+          void logout(2);
+          return;
+        }
+        const now = Date.now();
+        const lastActivity = parseActivityTimestamp(e.newValue, { now });
+        if (lastActivity === null) {
+          sessionStorage.setItem('inactivityLoggedOut', 'true');
+          void logout(2);
+          return;
+        }
+        if (lastActivity > lastStorageWrite) {
+          lastStorageWrite = lastActivity;
+        }
+        const elapsed = Math.max(0, now - lastActivity);
+        const remainingTime = Math.min(INACTIVITY_TIMEOUT_MS, INACTIVITY_TIMEOUT_MS - elapsed);
         if (remainingTime > 0) {
           timeoutId = setTimeout(checkAndPerformAutoLogout, remainingTime);
         } else {
@@ -194,20 +277,30 @@ const AppLayout = ({ theme, setTheme }) => {
     window.addEventListener('storage', handleStorageChange);
     activityEvents.forEach(event => window.addEventListener(event, handleUserActivity));
 
-    const initialLastActivity = parseInt(localStorage.getItem('lastUserActivity') || '0', 10);
-    const isRecentlyActive = initialLastActivity && (Date.now() - initialLastActivity < 30000);
-    if (initialLastActivity && !isRecentlyActive && (Date.now() - initialLastActivity >= INACTIVITY_TIMEOUT_MS)) {
-      checkAndPerformAutoLogout();
-    } else {
-      resetTimer();
+    const rawInitialLastActivity = localStorage.getItem('lastUserActivity');
+    if (rawInitialLastActivity !== null) {
+      const now = Date.now();
+      const initialLastActivity = parseActivityTimestamp(rawInitialLastActivity, { now });
+      if (initialLastActivity === null || now - initialLastActivity >= INACTIVITY_TIMEOUT_MS) {
+        checkAndPerformAutoLogout();
+        return () => {
+          if (timeoutId) clearTimeout(timeoutId);
+          window.removeEventListener('storage', handleStorageChange);
+          activityEvents.forEach(event => window.removeEventListener(event, handleUserActivity));
+        };
+      }
+      if (now - initialLastActivity < ACTIVITY_SYNC_INTERVAL_MS) {
+        lastStorageWrite = initialLastActivity;
+      }
     }
+    resetTimer();
 
     return () => {
       if (timeoutId) clearTimeout(timeoutId);
       window.removeEventListener('storage', handleStorageChange);
       activityEvents.forEach(event => window.removeEventListener(event, handleUserActivity));
     };
-  }, [user?.id || user?.email, isAuthPage, logout]);
+  }, [hasActiveUser, activeUserKey, isAuthPage, logout]);
 
   const toggleSidebar = () => {
     setIsSidebarOpen(prev => !prev);
@@ -217,10 +310,9 @@ const AppLayout = ({ theme, setTheme }) => {
     setIsSidebarOpen(false);
   }, [location.pathname]);
 
-  const userRole = String(user?.role || '').toLowerCase();
-  const isLearnerRole = isLearner || (userRole === 'user' || userRole === 'student' || userRole === 'end_user' || userRole === 'learner' || userRole === '3');
-  const showSidebar = !isAuthPage && user && isLearnerRole;
-  const isFullWidthPage = isAuthPage || isLegalOrPublicPage || (user && isLearnerRole);
+  const isLearnerUser = isLearner || isLearnerRole(user);
+  const showSidebar = !isAuthPage && user && isLearnerUser;
+  const isFullWidthPage = isAuthPage || isLegalOrPublicPage || (user && isLearnerUser);
 
   if (isLoading) {
     return (
@@ -260,6 +352,7 @@ const AppLayout = ({ theme, setTheme }) => {
 
   return (
     <div style={{ height: '100vh', display: 'flex', flexDirection: 'column', background: 'var(--bg-primary)', width: '100%', maxWidth: '100vw', overflow: 'hidden' }}>
+      <AuthExpiredRedirectHandler isAuthPage={isAuthPage} />
       {!isAuthPage && user && (
         <Navigation 
           toggleSidebar={toggleSidebar} 
@@ -441,9 +534,8 @@ const DashboardRedirect = () => {
   if (!isAuthenticated || !user) {
     return <Navigate to="/login" replace />;
   }
-  const role = String(user.role || '').toLowerCase();
-  const isLearnerRole = isLearner || role === 'user' || role === 'student' || role === 'end_user' || role === 'learner' || role === '3';
-  if (!isLearnerRole) return <Navigate to="/login" replace />;
+  const isLearnerUser = isLearner || isLearnerRole(user);
+  if (!isLearnerUser) return <Navigate to="/login" replace />;
   return (
     <ErrorBoundary>
       <UserDashboard />
@@ -455,6 +547,39 @@ const AppContent = () => {
   const { settings, updateSetting } = useThemeCustomizer();
   const theme = settings?.mode || 'dark';
   const setTheme = (nextMode) => updateSetting('mode', nextMode);
+  const apiConfigError = getApiConfigurationError();
+
+  if (apiConfigError) {
+    return (
+      <div
+        role="alert"
+        data-testid="api-config-error"
+        style={{
+          minHeight: '100vh',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: '24px',
+          background: 'var(--bg-primary, #0f172a)',
+          color: 'var(--text-primary, #f8fafc)',
+        }}
+      >
+        <div
+          style={{
+            maxWidth: '520px',
+            padding: '28px',
+            borderRadius: '14px',
+            border: '1px solid rgba(239, 68, 68, 0.45)',
+            background: 'rgba(239, 68, 68, 0.08)',
+            textAlign: 'center',
+          }}
+        >
+          <h2 style={{ margin: '0 0 10px 0', color: '#f87171' }}>API Configuration Error</h2>
+          <p style={{ margin: 0, lineHeight: 1.6, fontSize: '14px' }}>{apiConfigError}</p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <Router>

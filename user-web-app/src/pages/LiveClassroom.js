@@ -5,7 +5,7 @@ import { useAuth } from '../context/AuthContext';
 import { getAccessToken, isValidToken } from '../services/api';
 import { FALLBACK_LIVE_CLASSES } from '../services/liveClassMock';
 import { getAssetUrl, getAssetBaseUrl } from '../utils/assetUrl';
-import { getApiBaseUrl } from '../utils/apiUrl';
+import { getApiBaseUrl, isApiBaseUrlConfigured, getApiConfigurationError } from '../utils/apiUrl';
 import logger from '../utils/logger';
 import { toast } from '../context/ToastContext';
 
@@ -197,11 +197,17 @@ const LiveClassroom = () => {
         handleReceiveOffer(msg.offer, msg.from);
       } else if (msg.type === 'WEBRTC_ICE_CANDIDATE' && msg.candidate) {
         if (peerConnectionRef.current) {
-          peerConnectionRef.current.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(e => {});
+          peerConnectionRef.current.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch((error) => {
+            logger.warn('Failed to add WebRTC ICE candidate:', error);
+          });
         }
       } else if (msg.type === 'BROADCASTER_STOPPED') {
         if (peerConnectionRef.current) {
-          try { peerConnectionRef.current.close(); } catch (e) {}
+          try {
+            peerConnectionRef.current.close();
+          } catch (error) {
+            logger.warn('Failed to close WebRTC peer connection:', error);
+          }
           peerConnectionRef.current = null;
         }
         if (videoRef.current) {
@@ -211,14 +217,19 @@ const LiveClassroom = () => {
             fallbackVideo = liveClass.streamUrl;
           }
           videoRef.current.src = fallbackVideo;
-          videoRef.current.play().catch(e => {});
+          videoRef.current.play().catch((error) => {
+            logger.warn('Fallback stream autoplay was prevented:', error);
+          });
         }
         setIsLiveWebcamActive(false);
       }
     } catch (err) {
-      console.error('Incoming message parse error', err);
+      logger.error('Incoming message parse error', err);
     }
   };
+
+  const handleIncomingMessageRef = useRef(null);
+  handleIncomingMessageRef.current = handleIncomingMessage;
 
   // Cross-tab BroadcastChannel listener
   useEffect(() => {
@@ -227,14 +238,18 @@ const LiveClassroom = () => {
         const bc = new BroadcastChannel('virtual_classroom_channel');
         broadcastChannelRef.current = bc;
         bc.onmessage = (event) => {
-          handleIncomingMessage(event.data);
+          handleIncomingMessageRef.current?.(event.data);
         };
       }
     } catch (e) {
       logger.warn('BroadcastChannel not supported:', e);
     }
     return () => {
-      try { broadcastChannelRef.current?.close(); } catch (e) {}
+      try {
+        broadcastChannelRef.current?.close();
+      } catch (error) {
+        logger.warn('Failed to close BroadcastChannel:', error);
+      }
     };
   }, []);
 
@@ -302,27 +317,35 @@ const LiveClassroom = () => {
     }
   };
 
+  const fetchClassDetailsRef = useRef(null);
+  fetchClassDetailsRef.current = fetchClassDetails;
+
   useEffect(() => {
-    fetchClassDetails();
+    fetchClassDetailsRef.current?.();
   }, [id]);
 
+  const activePollId = activePoll?.id;
   // Reset voting state only when switching to a different poll
   useEffect(() => {
-    if (activePoll && activePoll.id && activePoll.id !== currentPollIdRef.current) {
-      currentPollIdRef.current = activePoll.id;
+    if (activePollId && activePollId !== currentPollIdRef.current) {
+      currentPollIdRef.current = activePollId;
       setHasVoted(false);
       setSelectedOptionId(null);
       setPollError('');
       isVotingRef.current = false;
       setIsVoting(false);
     }
-  }, [activePoll?.id]);
+  }, [activePollId]);
 
   // Handle receiving WebRTC live video/audio from instructor
   const handleReceiveOffer = async (offer, instructorId) => {
     try {
       if (peerConnectionRef.current) {
-        try { peerConnectionRef.current.close(); } catch (e) {}
+        try {
+          peerConnectionRef.current.close();
+        } catch (error) {
+          logger.warn('Failed to close existing WebRTC peer connection:', error);
+        }
       }
 
       const pc = new RTCPeerConnection({
@@ -380,6 +403,9 @@ const LiveClassroom = () => {
     }
   };
 
+  const currentUserName = currentUser.name || currentUser.username || 'Learner';
+  const liveClassStreamUrl = liveClass?.streamUrl;
+
   // WebSocket Connection (guarded against SecurityErrors on HTTPS)
   useEffect(() => {
     if (!id) return;
@@ -400,7 +426,7 @@ const LiveClassroom = () => {
           classId: id,
           user: {
             id: studentIdRef.current,
-            name: currentUser.name || currentUser.username || 'Learner',
+            name: currentUserName,
             role: 'student',
             avatar: '🧑‍🎓'
           }
@@ -416,7 +442,7 @@ const LiveClassroom = () => {
       ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(event.data);
-          handleIncomingMessage(msg);
+          handleIncomingMessageRef.current?.(msg);
         } catch (err) {
           console.error('WS parse error', err);
         }
@@ -424,17 +450,21 @@ const LiveClassroom = () => {
 
       return () => {
         if (peerConnectionRef.current) {
-          try { peerConnectionRef.current.close(); } catch (e) {}
+          try {
+            peerConnectionRef.current.close();
+          } catch (error) {
+            logger.warn('Failed to close WebRTC peer connection on cleanup:', error);
+          }
           peerConnectionRef.current = null;
         }
-        if (ws.readyState === WebSocket.OPEN) {
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
           ws.close();
         }
       };
     } catch (wsErr) {
       logger.warn('WebSocket could not be established:', wsErr);
     }
-  }, [id, liveClass?.streamUrl]);
+  }, [id, liveClassStreamUrl, currentUserName]);
 
   useEffect(() => {
     if (chatEndRef.current && typeof chatEndRef.current.scrollIntoView === 'function') {
@@ -493,7 +523,15 @@ const LiveClassroom = () => {
     setPollError('');
 
     try {
-      const apiBase = getApiBaseUrl() || getAssetBaseUrl();
+      if (!isApiBaseUrlConfigured()) {
+        setPollError(
+          getApiConfigurationError({ requireConfigured: true }) ||
+            'API base URL is missing or invalid.'
+        );
+        return;
+      }
+
+      const apiBase = getApiBaseUrl();
       const headers = buildPollVoteHeaders(token);
 
       const res = await fetch(`${apiBase}/api/live-classes/${id}/poll/vote`, {
@@ -547,7 +585,9 @@ const LiveClassroom = () => {
         try {
           const errData = await res.json();
           errMsg = errData?.message || errData?.error || '';
-        } catch (e) {}
+        } catch (error) {
+          logger.warn('Failed to parse poll vote error response:', error);
+        }
         setPollError(errMsg || t('liveClass.voteFailed', 'Failed to submit vote. Please try again.'));
       }
     } catch (err) {

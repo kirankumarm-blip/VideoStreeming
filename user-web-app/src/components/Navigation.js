@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../services/api';
 import { useAuth } from '../context/AuthContext';
@@ -10,6 +10,17 @@ import { getAssetUrl } from '../utils/assetUrl';
 import { formatDate } from '../utils/dateFormatter';
 import logoImg from '../assets/logo.png';
 import logger from '../utils/logger';
+
+const SEARCH_DEBOUNCE_MS = 300;
+const SEARCH_PAGE_LIMIT = 5;
+const EMPTY_SEARCH_RESULTS = {
+  courses: [],
+  videos: [],
+  resources: [],
+  categories: [],
+  total: 0,
+  hasMore: false
+};
 
 const Navigation = ({ toggleSidebar, theme, setTheme }) => {
   const { user, logout } = useAuth();
@@ -30,7 +41,11 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
   
   const [searchQuery, setSearchQuery] = useState(headerSearch);
   const [isSearchDropdownOpen, setIsSearchDropdownOpen] = useState(false);
-  const [searchIndex, setSearchIndex] = useState({ courses: [], videos: [], categories: [] });
+  const [searchResults, setSearchResults] = useState(EMPTY_SEARCH_RESULTS);
+  const [isSearching, setIsSearching] = useState(false);
+  const [searchError, setSearchError] = useState('');
+  const [searchPage, setSearchPage] = useState(1);
+  const [searchRefreshNonce, setSearchRefreshNonce] = useState(0);
   const [recentSearches, setRecentSearches] = useState(() => {
     try {
       return JSON.parse(localStorage.getItem('recentSearches') || '[]');
@@ -46,42 +61,132 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
   const searchContainerRef = useRef(null);
   const searchInputRef = useRef(null);
   const paletteBtnRef = useRef(null);
-  const hasLoadedIndexRef = useRef(false);
+  const activeSearchControllerRef = useRef(null);
   const { isPopoverOpen, setIsPopoverOpen, settings, updateSetting } = useThemeCustomizer();
 
   // Sync searchQuery when headerSearch changes in URL
   useEffect(() => {
     setSearchQuery(headerSearch);
+    setSearchPage(1);
   }, [headerSearch]);
 
-  // Load search index on-demand once
-  const loadSearchIndex = async () => {
-    if (hasLoadedIndexRef.current) return;
-    hasLoadedIndexRef.current = true;
-    try {
-      const [coursesRes, videosRes, categoriesRes] = await Promise.allSettled([
-        api.videos.getAllCourses ? api.videos.getAllCourses() : api.dashboard.getUser('getAllCourses'),
-        api.videos.list ? api.videos.list() : api.dashboard.getUser('getAllVideos'),
-        api.categories ? api.categories.list() : api.dashboard.getUser('categories')
-      ]);
+  const refreshSearch = useCallback(() => {
+    setSearchPage(1);
+    setSearchRefreshNonce((n) => n + 1);
+  }, []);
 
-      const normalizeList = (res) => {
-        if (res.status !== 'fulfilled' || !res.value) return [];
-        const val = res.value;
-        if (Array.isArray(val)) return val;
-        if (val.data && Array.isArray(val.data)) return val.data;
-        if (val.json && Array.isArray(val.json)) return val.json;
-        return [];
-      };
+  // Refresh active search results when the underlying course or video catalogue changes
+  useEffect(() => {
+    const handleCatalogUpdated = () => {
+      refreshSearch();
+    };
+    window.addEventListener('catalog-updated', handleCatalogUpdated);
+    return () => window.removeEventListener('catalog-updated', handleCatalogUpdated);
+  }, [refreshSearch]);
 
-      const courses = normalizeList(coursesRes).map(c => c.json || c);
-      const videos = normalizeList(videosRes).map(v => v.json || v);
-      const categories = normalizeList(categoriesRes).map(cat => cat.json || cat);
-      setSearchIndex({ courses, videos, categories });
-    } catch (err) {
-      logger.warn("Failed to load global search index:", err);
+  // Debounced backend global search across courses, videos, resources, and categories
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      if (activeSearchControllerRef.current) {
+        activeSearchControllerRef.current.abort();
+      }
+      setSearchResults(EMPTY_SEARCH_RESULTS);
+      setSearchError('');
+      setIsSearching(false);
+      return;
     }
-  };
+
+    let isActive = true;
+    setIsSearching(true);
+    setSearchError('');
+
+    const timerId = setTimeout(async () => {
+      if (activeSearchControllerRef.current) {
+        activeSearchControllerRef.current.abort();
+      }
+      const controller = new AbortController();
+      activeSearchControllerRef.current = controller;
+
+      try {
+        const res = await api.search.global(trimmed, {
+          limit: SEARCH_PAGE_LIMIT,
+          page: searchPage,
+          signal: controller.signal
+        });
+        if (!isActive || controller.signal.aborted) return;
+
+        const payload = res?.data && !Array.isArray(res.data) ? res.data : (res || {});
+        const nextCourses = Array.isArray(payload.courses) ? payload.courses : [];
+        const nextVideos = Array.isArray(payload.videos) ? payload.videos : [];
+        const nextResources = Array.isArray(payload.resources) ? payload.resources : [];
+        const nextCategories = Array.isArray(payload.categories) ? payload.categories : [];
+        const nextHasMore = Boolean(payload.hasMore);
+
+        setSearchResults((prev) => {
+          if (searchPage <= 1) {
+            const total =
+              typeof payload.total === 'number'
+                ? payload.total
+                : nextCourses.length + nextVideos.length + nextResources.length + nextCategories.length;
+            return {
+              courses: nextCourses,
+              videos: nextVideos,
+              resources: nextResources,
+              categories: nextCategories,
+              total,
+              hasMore: nextHasMore
+            };
+          }
+
+          const mergeUnique = (existing, incoming, keyFn) => {
+            const seen = new Set(existing.map(keyFn));
+            const appended = incoming.filter((item) => {
+              const key = keyFn(item);
+              if (seen.has(key)) return false;
+              seen.add(key);
+              return true;
+            });
+            return [...existing, ...appended];
+          };
+
+          const courses = mergeUnique(prev.courses, nextCourses, (c) => String(c.id || c.title));
+          const videos = mergeUnique(prev.videos, nextVideos, (v) => String(v.id || v.title));
+          const resources = mergeUnique(prev.resources, nextResources, (r) => String(r.id || r.fileName));
+          const categories = mergeUnique(prev.categories, nextCategories, (cat) =>
+            String(typeof cat === 'object' ? (cat.id || cat.name || cat.title) : cat)
+          );
+
+          return {
+            courses,
+            videos,
+            resources,
+            categories,
+            total: courses.length + videos.length + resources.length + categories.length,
+            hasMore: nextHasMore
+          };
+        });
+      } catch (err) {
+        if (err?.name === 'AbortError' || controller.signal.aborted || !isActive) {
+          return;
+        }
+        logger.warn('Failed to execute global search:', err);
+        setSearchError(err?.message || 'Unable to load search results. Please try again.');
+      } finally {
+        if (isActive && !controller.signal.aborted) {
+          setIsSearching(false);
+        }
+      }
+    }, SEARCH_DEBOUNCE_MS);
+
+    return () => {
+      isActive = false;
+      clearTimeout(timerId);
+      if (activeSearchControllerRef.current) {
+        activeSearchControllerRef.current.abort();
+      }
+    };
+  }, [searchQuery, searchPage, searchRefreshNonce]);
 
   // Fetch notifications once on initial mount
   useEffect(() => {
@@ -94,7 +199,6 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
       if ((e.key === '/' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) ||
           ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k')) {
         e.preventDefault();
-        loadSearchIndex();
         searchInputRef.current?.focus();
         setIsSearchDropdownOpen(true);
       }
@@ -238,84 +342,6 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
     }
   };
 
-  // Compute categorized search results across courses, videos, resources, and categories
-  const searchResults = useMemo(() => {
-    const rawQuery = searchQuery.trim().toLowerCase();
-    if (!rawQuery) return { courses: [], videos: [], resources: [], categories: [], total: 0 };
-
-    // Expand common codebase & domain typos and synonyms so searches match accurately
-    const queryVariants = [rawQuery];
-    if (rawQuery.includes('couse')) queryVariants.push(rawQuery.replace(/couse/g, 'course'));
-    if (rawQuery.includes('course')) queryVariants.push(rawQuery.replace(/course/g, 'couse'));
-    if (rawQuery.includes('webcast')) queryVariants.push(rawQuery.replace(/webcast/g, 'class'));
-    if (rawQuery.includes('class')) queryVariants.push(rawQuery.replace(/class/g, 'webcast'));
-    if (rawQuery.includes('streeming')) queryVariants.push(rawQuery.replace(/streeming/g, 'streaming'));
-    if (rawQuery.includes('streaming')) queryVariants.push(rawQuery.replace(/streaming/g, 'streeming'));
-
-    const matchesAny = (text) => queryVariants.some(q => text.includes(q));
-
-    // Search in Courses
-    const matchedCourses = (searchIndex.courses || []).filter(c => {
-      const title = String(c.title || c.name || '').toLowerCase();
-      const desc = String(c.description || '').toLowerCase();
-      const instructor = String(c.instructor || '').toLowerCase();
-      const category = String(c.category || '').toLowerCase();
-      const tags = Array.isArray(c.tags) ? c.tags.join(' ').toLowerCase() : String(c.tags || '').toLowerCase();
-      return matchesAny(title) || matchesAny(desc) || matchesAny(instructor) || matchesAny(category) || matchesAny(tags);
-    }).slice(0, 5);
-
-    // Search in Videos / Lessons
-    const matchedVideos = (searchIndex.videos || []).filter(v => {
-      const title = String(v.title || v.video_title || v.name || '').toLowerCase();
-      const desc = String(v.description || '').toLowerCase();
-      const instructor = String(v.instructor || '').toLowerCase();
-      const category = String(v.category || '').toLowerCase();
-      const tags = Array.isArray(v.tags) ? v.tags.join(' ').toLowerCase() : String(v.tags || '').toLowerCase();
-      return matchesAny(title) || matchesAny(desc) || matchesAny(instructor) || matchesAny(category) || matchesAny(tags);
-    }).slice(0, 5);
-
-    // Search in Resources / Documents / PDFs
-    const matchedResources = [];
-    (searchIndex.videos || []).forEach(v => {
-      const files = v.files || v.resources || v.attachments || [];
-      if (Array.isArray(files)) {
-        files.forEach(f => {
-          const fName = String(f.file_name || f.fileName || f.name || f.title || '').toLowerCase();
-          const fType = String(f.file_type || f.type || '').toLowerCase();
-          if (matchesAny(fName) || matchesAny(fType)) {
-            matchedResources.push({
-              id: f.id || `${v.id}_res_${fName}`,
-              fileName: f.file_name || f.fileName || f.name || f.title || 'Resource Document',
-              fileType: f.file_type || f.type || 'PDF',
-              fileUrl: f.file_url || f.url || '',
-              videoId: v.id,
-              videoTitle: v.title || v.video_title
-            });
-          }
-        });
-      }
-    });
-
-    // Search in Categories
-    const matchedCategories = (searchIndex.categories || []).filter(cat => {
-      const name = String(typeof cat === 'object' ? (cat.name || cat.title || cat.category_name) : cat).toLowerCase();
-      let subNames = '';
-      if (typeof cat === 'object' && cat.sub_categories) {
-        subNames = (Array.isArray(cat.sub_categories) ? cat.sub_categories.map(s => typeof s === 'object' ? s.name : s).join(' ') : String(cat.sub_categories)).toLowerCase();
-      }
-      return matchesAny(name) || matchesAny(subNames);
-    }).slice(0, 4);
-
-    const total = matchedCourses.length + matchedVideos.length + matchedResources.length + matchedCategories.length;
-    return {
-      courses: matchedCourses,
-      videos: matchedVideos,
-      resources: matchedResources.slice(0, 4),
-      categories: matchedCategories,
-      total
-    };
-  }, [searchQuery, searchIndex]);
-
   const saveRecentSearch = (term) => {
     if (!term || !term.trim()) return;
     const cleanTerm = term.trim();
@@ -324,7 +350,9 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
       const updated = [cleanTerm, ...filtered].slice(0, 6);
       try {
         localStorage.setItem('recentSearches', JSON.stringify(updated));
-      } catch (e) {}
+      } catch (error) {
+        logger.warn('Failed to save recent searches to storage:', error);
+      }
       return updated;
     });
   };
@@ -335,7 +363,9 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
       const updated = prev.filter(t => t !== termToRemove);
       try {
         localStorage.setItem('recentSearches', JSON.stringify(updated));
-      } catch (e) {}
+      } catch (error) {
+        logger.warn('Failed to update recent searches in storage:', error);
+      }
       return updated;
     });
   };
@@ -345,7 +375,9 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
     setRecentSearches([]);
     try {
       localStorage.removeItem('recentSearches');
-    } catch (e) {}
+    } catch (error) {
+      logger.warn('Failed to clear recent searches from storage:', error);
+    }
   };
 
   const handleExecuteSearch = (term) => {
@@ -396,11 +428,6 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
     } catch (e) {
       console.error('Failed to save notification read status', e);
     }
-  };
-
-  const toggleTheme = () => {
-    const nextTheme = theme === 'dark' ? 'light' : 'dark';
-    setTheme(nextTheme);
   };
 
   const handleLogout = async () => {
@@ -495,12 +522,11 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
             value={searchQuery}
             onChange={(e) => {
               setSearchQuery(e.target.value);
+              setSearchPage(1);
               setIsSearchDropdownOpen(true);
-              loadSearchIndex();
             }}
             onFocus={() => {
               setIsSearchDropdownOpen(true);
-              loadSearchIndex();
             }}
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
@@ -515,6 +541,9 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
               className="header-search-clear"
               onClick={() => {
                 setSearchQuery('');
+                setSearchPage(1);
+                setSearchResults(EMPTY_SEARCH_RESULTS);
+                setSearchError('');
                 searchInputRef.current?.focus();
               }}
               title={t('nav.clearSearch') || 'Clear search'}
@@ -529,7 +558,26 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
         {isSearchDropdownOpen && (
           <div className="header-search-dropdown glass-card animate-fade-in">
             {searchQuery.trim() ? (
-              searchResults.total > 0 ? (
+              isSearching && searchResults.total === 0 ? (
+                <output className="search-no-results" data-testid="search-loading" style={{ display: 'block' }}>
+                  <span style={{ display: 'block', fontWeight: 600, color: 'var(--text-primary)' }}>
+                    {t('nav.searching') || 'Searching...'}
+                  </span>
+                </output>
+              ) : searchError ? (
+                <div className="search-no-results" role="alert" data-testid="search-error">
+                  <div style={{ fontWeight: 600, color: '#ef4444', marginBottom: '8px' }}>
+                    {searchError}
+                  </div>
+                  <button
+                    type="button"
+                    className="search-cat-tag-btn"
+                    onClick={refreshSearch}
+                  >
+                    {t('nav.retrySearch') || 'Retry'}
+                  </button>
+                </div>
+              ) : searchResults.total > 0 ? (
                 <>
                   {/* Courses section */}
                   {searchResults.courses.length > 0 && (
@@ -657,8 +705,27 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
                     </div>
                   )}
 
-                  {/* View All Search Results button */}
-                  <div className="search-footer-action">
+                  {/* View All Search Results & Pagination / Refresh actions */}
+                  <div className="search-footer-action" style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                    {searchResults.hasMore && (
+                      <button
+                        type="button"
+                        className="search-cat-tag-btn"
+                        disabled={isSearching}
+                        onClick={() => setSearchPage((p) => p + 1)}
+                      >
+                        {isSearching ? 'Loading...' : (t('nav.loadMore') || 'Load more')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="search-cat-tag-btn"
+                      aria-label="Refresh search results"
+                      disabled={isSearching}
+                      onClick={refreshSearch}
+                    >
+                      ↻ Refresh
+                    </button>
                     <button
                       type="button"
                       className="search-view-all-btn"
@@ -999,12 +1066,24 @@ const Navigation = ({ toggleSidebar, theme, setTheme }) => {
         {/* Notifications */}
         {user && (
           <div ref={notifRef} style={{ position: 'relative' }} className="nav-notifications">
-            <div onClick={() => {
-              setShowNotifDropdown(!showNotifDropdown);
-            }} className="notification-bell" style={{ position: 'relative', cursor: 'pointer', padding: '6px' }}>
+            <button
+              type="button"
+              aria-label="Notifications"
+              onClick={() => {
+                setShowNotifDropdown(!showNotifDropdown);
+              }}
+              className="notification-bell"
+              style={{
+                position: 'relative',
+                cursor: 'pointer',
+                padding: '6px',
+                background: 'transparent',
+                border: 'none'
+              }}
+            >
               <span style={{ fontSize: '20px' }}>🔔</span>
               {unreadCount > 0 && <span className="bell-badge">{unreadCount}</span>}
-            </div>
+            </button>
 
             {showNotifDropdown && (
               <div className="notification-dropdown glass-card">

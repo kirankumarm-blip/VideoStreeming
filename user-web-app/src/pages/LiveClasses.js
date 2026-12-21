@@ -2,8 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useLanguage } from '../context/LanguageContext';
 import { useAuth } from '../context/AuthContext';
-import { getApiBaseUrl } from '../utils/apiUrl';
-import { getAssetBaseUrl } from '../utils/assetUrl';
+import { getApiBaseUrl, isApiBaseUrlConfigured, getApiConfigurationError } from '../utils/apiUrl';
 import { logFormError, extractRequestId } from '../utils/formErrorHandler';
 import { getDemoLiveClasses } from '../services/liveClassMock';
 
@@ -130,8 +129,7 @@ export const getNextUpcomingSession = (classes, referenceTime = Date.now()) => {
 const LiveClasses = ({ initialDemoMode = false }) => {
   const navigate = useNavigate();
   const { t } = useLanguage();
-  const { user } = useAuth();
-  const currentUser = user || {};
+  useAuth();
 
   const [classes, setClasses] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -180,7 +178,16 @@ const LiveClasses = ({ initialDemoMode = false }) => {
     }
 
     try {
-      const apiBase = getApiBaseUrl() || getAssetBaseUrl();
+      if (!isApiBaseUrlConfigured()) {
+        setClasses([]);
+        setError(
+          getApiConfigurationError({ requireConfigured: true }) ||
+            'API base URL is missing or invalid.'
+        );
+        return;
+      }
+
+      const apiBase = getApiBaseUrl();
       const res = await fetch(`${apiBase}/api/live-classes`);
 
       if (res.ok) {
@@ -223,16 +230,19 @@ const LiveClasses = ({ initialDemoMode = false }) => {
     }
   };
 
+  const fetchClassesRef = useRef(null);
+  fetchClassesRef.current = fetchClasses;
+
   useEffect(() => {
     if (isDemoMode) {
       loadDemoData();
       return;
     }
-    fetchClasses(true);
+    fetchClassesRef.current?.(true);
     const interval = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'hidden') {
         if (!isDemoMode) {
-          fetchClasses(false);
+          fetchClassesRef.current?.(false);
         }
       }
     }, 15000);

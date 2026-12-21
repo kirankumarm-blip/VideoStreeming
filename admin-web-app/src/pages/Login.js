@@ -1,16 +1,18 @@
-import React, { useState, useEffect } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
-import { api, clearTokens, isValidToken, setSessionData } from '../services/api';
+import React, { useState, useEffect, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { api, clearTokens, isValidToken, setSessionData, SESSION_TTL_MS } from '../services/api';
 import Background3D from '../components/Background3D';
 import { useLanguage } from '../context/LanguageContext';
 import { useAuth } from '../context/AuthContext';
 import logoImg from '../assets/logo.png';
+import logger from '../utils/logger';
+import { validatePassword } from '../utils/passwordPolicy';
 
 // 6-Digit Pin Input Component
-const SixDigitOtpInput = ({ value, onChange, disabled }) => {
+export const SixDigitOtpInput = ({ value, onChange, disabled }) => {
   const inputRefs = React.useRef([]);
 
-  const digits = Array(6).fill('').map((_, i) => (value && value[i]) || '');
+  const digits = Array.from({ length: 6 }, (_, i) => (value && value[i]) || '');
 
   const handleChange = (e, index) => {
     const val = e.target.value.replace(/\D/g, '');
@@ -61,17 +63,21 @@ const SixDigitOtpInput = ({ value, onChange, disabled }) => {
 
   return (
     <div 
+      role="group"
+      aria-label="6-digit verification code"
       style={{ display: 'flex', gap: '8px', justifyContent: 'center', margin: '20px 0 28px' }}
       onPaste={handlePaste}
     >
-      {Array(6).fill(0).map((_, i) => (
+      {Array.from({ length: 6 }, (_, i) => (
         <input
-          key={i}
+          key={`otp-slot-${i + 1}`}
           ref={(el) => (inputRefs.current[i] = el)}
           type="text"
           inputMode="numeric"
           pattern="[0-9]*"
           maxLength="1"
+          autoComplete={i === 0 ? 'one-time-code' : 'off'}
+          aria-label={`OTP digit ${i + 1} of 6`}
           value={digits[i]}
           onChange={(e) => handleChange(e, i)}
           onKeyDown={(e) => handleKeyDown(e, i)}
@@ -215,7 +221,11 @@ const Login = () => {
         sessionStorage.removeItem('rememberedPassword');
 
         setTempLoginData(res);
-        try { sessionStorage.setItem('tempLoginData', JSON.stringify(res)); } catch (e) {}
+        try {
+          sessionStorage.setItem('tempLoginData', JSON.stringify(res));
+        } catch (error) {
+          logger.warn('Failed to store temporary login data in sessionStorage:', error);
+        }
         setAuthMode('otp');
         setTimer(120);
         setTimerActive(true);
@@ -293,7 +303,11 @@ const Login = () => {
       // Reject undefined, null, empty strings, whitespace-only values, literal "undefined" or "null"
       if (!isValidToken(finalAccessToken) || !isValidToken(finalRefreshToken)) {
         clearTokens();
-        try { sessionStorage.removeItem('tempLoginData'); } catch (e) {}
+        try {
+          sessionStorage.removeItem('tempLoginData');
+        } catch (error) {
+          logger.warn('Failed to remove temporary login data:', error);
+        }
         showError('Login failed: Authentication token was not received. Please try again.');
         setError('Login failed: Authentication token was not received. Please try again.');
         setLoading(false);
@@ -325,7 +339,11 @@ const Login = () => {
         localStorage.removeItem('lastUserActivity');
         localStorage.removeItem('rememberedPassword');
         sessionStorage.removeItem('rememberedPassword');
-        try { sessionStorage.removeItem('tempLoginData'); } catch (e) {}
+        try {
+          sessionStorage.removeItem('tempLoginData');
+        } catch (error) {
+          logger.warn('Failed to clear temporary login data during learner redirect:', error);
+        }
 
         const learnerUrl = `http://localhost:3001/VideoStreeming/#/?sso_token=${encodeURIComponent(accessToken)}&sso_refresh_token=${encodeURIComponent(refreshToken)}&sso_email=${encodeURIComponent(userEmail)}&sso_name=${encodeURIComponent(name)}&sso_id=${encodeURIComponent(userId)}&sso_role=user`;
         
@@ -347,7 +365,11 @@ const Login = () => {
         localStorage.removeItem('user');
         localStorage.removeItem('admin_user');
         localStorage.removeItem('lastUserActivity');
-        try { sessionStorage.removeItem('tempLoginData'); } catch (e) {}
+        try {
+          sessionStorage.removeItem('tempLoginData');
+        } catch (error) {
+          logger.warn('Failed to clear temporary login data for unrecognized role:', error);
+        }
         showError('Access Denied: Unrecognized role for the Admin Portal.');
         setLoading(false);
         return;
@@ -365,7 +387,7 @@ const Login = () => {
       };
 
       // Set session data with expiration: both sessionStorage and localStorage for reliable multi-tab & API call access
-      const expiresAt = resData.expiresAt || (Date.now() + 60 * 60 * 1000);
+      const expiresAt = resData.expiresAt || (Date.now() + SESSION_TTL_MS);
       setSessionData(finalUser, expiresAt, { accessToken, refreshToken });
       try {
         localStorage.setItem('admin_user', JSON.stringify(finalUser));
@@ -381,7 +403,10 @@ const Login = () => {
         }
         localStorage.setItem('lastUserActivity', Date.now().toString());
         sessionStorage.removeItem('tempLoginData');
-      } catch (e) {}
+      } catch (error) {
+        logger.error('Failed to persist admin session after OTP verification:', error);
+        showError('Unable to save login session in browser storage. Please check browser settings.');
+      }
 
       // Update AuthContext state immediately so route guards recognize active session
       if (typeof authLogin === 'function') {
@@ -436,48 +461,88 @@ const Login = () => {
     }
   };
 
-  const handleForgotSubmit = (e) => {
+  const handleForgotSubmit = async (e) => {
     e.preventDefault();
     setError('');
-    setLoading(true);
+    setSuccessMessage('');
 
-    // Simulate sending reset token (N8N API workflow simulation)
-    setTimeout(() => {
-      setLoading(false);
-      setSuccessMessage('A simulated password reset token was sent. Use token: "RESET-MOCK-123" to reset password.');
+    const trimmedEmail = (forgotEmail || '').trim();
+    if (!trimmedEmail) {
+      setError('Please enter your registered email address.');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const res = await api.auth.forgotPassword(trimmedEmail);
+      const msg =
+        (res && res.message) ||
+        'If an account exists for that email address, password reset instructions have been sent.';
+      setSuccessMessage(msg);
+      setResetToken('');
       setAuthMode('reset');
-      setResetToken('RESET-MOCK-123'); // Autofill for user convenience
-    }, 1200);
+    } catch (err) {
+      logger.error('Forgot password request failed:', err);
+      setError(err?.message || 'Failed to send password reset instructions. Please try again.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   const handleResetSubmit = async (e) => {
     e.preventDefault();
     setError('');
+    setSuccessMessage('');
+
+    const trimmedToken = (resetToken || '').trim();
+    if (!trimmedToken) {
+      setError('Please enter the reset token sent to your email.');
+      return;
+    }
 
     if (newPassword !== confirmPassword) {
       setError('Passwords do not match');
       return;
     }
 
-    if (newPassword.length < 6) {
-      setError('Password must be at least 6 characters long');
+    const validation = validatePassword(newPassword);
+    if (!validation.isValid) {
+      setError(validation.firstError);
       return;
     }
 
     setLoading(true);
-
-    // Simulate updating password via API
-    setTimeout(() => {
-      setLoading(false);
-      setSuccessMessage('Password reset successfully. Please login with your new password.');
+    try {
+      const res = await api.auth.resetPassword(
+        (forgotEmail || '').trim(),
+        trimmedToken,
+        newPassword
+      );
+      const msg =
+        (res && res.message) ||
+        'Password reset successfully. Please login with your new password.';
+      setSuccessMessage(msg);
       setAuthMode('login');
-      setEmail(forgotEmail);
+      setEmail((forgotEmail || '').trim());
       setPassword('');
-    }, 1200);
+      setResetToken('');
+      setNewPassword('');
+      setConfirmPassword('');
+    } catch (err) {
+      logger.error('Reset password request failed:', err);
+      setError(err?.message || 'Failed to reset password. Please check your reset token and try again.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   // Pre-fill email and password if remembered
   const [theme, setTheme] = useState(() => localStorage.getItem('theme') || 'dark');
+
+  const authLoginRef = useRef(authLogin);
+  authLoginRef.current = authLogin;
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
 
   React.useEffect(() => {
     // Automatically purge legacy saved passwords from browser storage
@@ -503,7 +568,7 @@ const Login = () => {
         role_id: ssoRole === 'super_admin' ? 1 : 2,
         originalRole: ssoRole
       };
-      setSessionData(finalUser, Date.now() + 60 * 60 * 1000, { accessToken: ssoToken, refreshToken: ssoRefreshToken });
+      setSessionData(finalUser, Date.now() + SESSION_TTL_MS, { accessToken: ssoToken, refreshToken: ssoRefreshToken });
       try {
         localStorage.setItem('admin_user', JSON.stringify(finalUser));
         localStorage.setItem('user', JSON.stringify(finalUser));
@@ -513,11 +578,14 @@ const Login = () => {
         localStorage.setItem('admin_refreshToken', ssoRefreshToken);
         localStorage.setItem('token', ssoRefreshToken);
         localStorage.setItem('lastUserActivity', Date.now().toString());
-      } catch (e) {}
-      if (typeof authLogin === 'function') {
-        authLogin(finalUser);
+      } catch (error) {
+        logger.error('Failed to persist SSO login session in browser storage:', error);
+        showError('Unable to save login session in browser storage. Please check browser settings.');
       }
-      navigate(ssoRole === 'super_admin' ? '/super-admin' : '/admin');
+      if (typeof authLoginRef.current === 'function') {
+        authLoginRef.current(finalUser);
+      }
+      navigateRef.current(ssoRole === 'super_admin' ? '/super-admin' : '/admin');
       return;
     }
 
@@ -630,6 +698,42 @@ const Login = () => {
 
       {/* Auth Form Overlay Container */}
       <div className="auth-card glass-card animate-fade-in" style={{ position: 'relative', zIndex: 10 }}>
+        {error && (
+          <div
+            role="alert"
+            style={{
+              marginBottom: '16px',
+              padding: '12px 14px',
+              borderRadius: '10px',
+              background: 'rgba(239, 68, 68, 0.12)',
+              border: '1px solid rgba(239, 68, 68, 0.35)',
+              color: '#f87171',
+              fontSize: '13px',
+              fontWeight: 600,
+              textAlign: 'center'
+            }}
+          >
+            {error}
+          </div>
+        )}
+        {successMessage && (
+          <output
+            style={{
+              display: 'block',
+              marginBottom: '16px',
+              padding: '12px 14px',
+              borderRadius: '10px',
+              background: 'rgba(16, 185, 129, 0.12)',
+              border: '1px solid rgba(16, 185, 129, 0.35)',
+              color: '#34d399',
+              fontSize: '13px',
+              fontWeight: 600,
+              textAlign: 'center'
+            }}
+          >
+            {successMessage}
+          </output>
+        )}
         {authMode === 'login' && (
           <form onSubmit={handleLoginSubmit} autoComplete="on">
             <h2 style={{ fontSize: '28px', fontWeight: 800, marginBottom: '8px', textAlign: 'center', color: 'var(--text-primary)', fontFamily: "'Space Grotesk', sans-serif" }}>

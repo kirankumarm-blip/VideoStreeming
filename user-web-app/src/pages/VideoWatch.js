@@ -1,8 +1,6 @@
 import { offlineStorage } from '../utils/offlineStorage';
-import { getAssetUrl, getAssetBaseUrl } from '../utils/assetUrl';
+import { getAssetUrl, getAssetBaseUrl, resolveVideoUrl } from '../utils/assetUrl';
 import { getApiBaseUrl } from '../utils/apiUrl';
-import { generateCorrelationId, handleFormApiError } from '../utils/formErrorHandler';
-import logger from '../utils/logger';
 import { toast } from '../context/ToastContext';
 import ConfirmDialog from '../components/ConfirmDialog';
 import React, { useState, useEffect, useRef } from 'react';
@@ -12,440 +10,19 @@ import { api, decryptUrl, decryptIfNeeded } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { useLanguage } from '../context/LanguageContext';
 import PremiumSelect from '../components/PremiumSelect';
-import logoImg from '../assets/logo.png';
 import Player from '../components/video/Player';
+import MediaUnavailable from '../components/video/MediaUnavailable';
 import QuizPanel from '../components/video/QuizPanel';
 import CertificatePanel from '../components/video/CertificatePanel';
 import StudyRoomChat from '../components/video/StudyRoomChat';
-import { formatTime } from '../hooks/useVideoPlayer';
 import { useVideoQuiz, findQuizForChapter } from '../hooks/useVideoQuiz';
 import { useStudyRoom } from '../hooks/useStudyRoom';
-
-const SUPPORTED_SUBTITLE_LANGUAGES = [
-  { id: 'en', code: 'en', name: 'English', label: 'English', default: true },
-  { id: 'hi', code: 'hi', name: 'Hindi', label: 'Hindi', default: false },
-  { id: 'kn', code: 'kn', name: 'Kannada', label: 'Kannada', default: false },
-  { id: 'te', code: 'te', name: 'Telugu', label: 'Telugu', default: false }
-];
-
-
-
-// Lightweight WebVTT Parser
-const parseWebVTT = (vttText) => {
-  if (!vttText || typeof vttText !== 'string') return [];
-  const lines = vttText.split(/\r?\n/);
-  const cues = [];
-  let currentCue = null;
-  const timeRegex = /(?:(\d+):)?(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(?:(\d+):)?(\d{2}):(\d{2})[.,](\d{3})/;
-
-  const parseTime = (h, m, s, ms) => {
-    const hours = parseInt(h || '0', 10);
-    const minutes = parseInt(m, 10);
-    const seconds = parseInt(s, 10);
-    const millis = parseInt(ms, 10);
-    return hours * 3600 + minutes * 60 + seconds + millis / 1000;
-  };
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (!line || line.startsWith('WEBVTT') || line.startsWith('NOTE')) continue;
-
-    const match = line.match(timeRegex);
-    if (match) {
-      if (currentCue && currentCue.text) cues.push(currentCue);
-      const start = parseTime(match[1], match[2], match[3], match[4]);
-      const end = parseTime(match[5], match[6], match[7], match[8]);
-      currentCue = {
-        id: cues.length + 1,
-        start: Math.round(start * 100) / 100,
-        end: Math.round(end * 100) / 100,
-        speaker: 'Instructor',
-        text: ''
-      };
-    } else if (currentCue) {
-      if (currentCue.text) currentCue.text += ' ';
-      currentCue.text += line;
-    }
-  }
-  if (currentCue && currentCue.text) cues.push(currentCue);
-  return cues;
-};
-
-// Normalize and extract complete multilingual subtitle URLs & transcript cues from API video object
-const extractVideoMultilingualData = (videoObj) => {
-  const result = {
-    subtitles: {},    // { en: url, hi: url, kn: url, te: url }
-    transcripts: {},  // { en: [cues], hi: [cues], kn: [cues], te: [cues] }
-    availableLanguages: []
-  };
-
-  if (!videoObj) return result;
-
-  // 1. Subtitles Map from videoObj.subtitles or videoObj.subtitleTracks
-  if (Array.isArray(videoObj.subtitles)) {
-    videoObj.subtitles.forEach(s => {
-      const code = (s.language_code || s.srclang || s.lang || s.code || '').toLowerCase();
-      const url = s.subtitle_url || s.src || s.url || '';
-      if (code && url) {
-        result.subtitles[code] = url;
-      }
-    });
-  } else if (videoObj.subtitles && typeof videoObj.subtitles === 'object') {
-    Object.entries(videoObj.subtitles).forEach(([k, v]) => {
-      if (typeof v === 'string' && v) {
-        result.subtitles[k.toLowerCase()] = v;
-      } else if (v && typeof v === 'object') {
-        const url = v.subtitle_url || v.src || v.url;
-        if (url) result.subtitles[k.toLowerCase()] = url;
-      }
-    });
-  }
-
-  const tracks = videoObj.subtitleTracks || videoObj.subtitle_tracks;
-  if (Array.isArray(tracks)) {
-    tracks.forEach(t => {
-      const code = (t.srclang || t.language_code || t.lang || t.code || '').toLowerCase();
-      const url = t.src || t.subtitle_url || t.url || '';
-      if (code && url && !result.subtitles[code]) {
-        result.subtitles[code] = url;
-      }
-    });
-  }
-
-  const normalizeCue = (c, idx) => {
-    const rawStart = c.start ?? c.start_time ?? c.startTime ?? idx * 3;
-    const rawEnd = c.end ?? c.end_time ?? c.endTime ?? (rawStart + 3);
-    return {
-      id: c.id ?? idx + 1,
-      start: typeof rawStart === 'number' ? rawStart : parseFloat(rawStart) || 0,
-      end: typeof rawEnd === 'number' ? rawEnd : parseFloat(rawEnd) || (rawStart + 3),
-      speaker: c.speaker || 'Instructor',
-      text: String(c.text ?? c.content ?? c.dialogue ?? '').trim()
-    };
-  };
-
-  // 2. Transcripts Map
-  if (videoObj.transcripts && typeof videoObj.transcripts === 'object' && !Array.isArray(videoObj.transcripts)) {
-    Object.entries(videoObj.transcripts).forEach(([k, v]) => {
-      const code = k.toLowerCase();
-      let list = [];
-      if (Array.isArray(v)) {
-        list = v.map(normalizeCue);
-      } else if (v && Array.isArray(v.segments)) {
-        list = v.segments.map(normalizeCue);
-      } else if (v && Array.isArray(v.transcript)) {
-        list = v.transcript.map(normalizeCue);
-      }
-      if (list.length > 0) {
-        result.transcripts[code] = list;
-      }
-    });
-  }
-
-  const rawTranscriptArray = Array.isArray(videoObj.transcripts) ? videoObj.transcripts : (Array.isArray(videoObj.transcript) ? videoObj.transcript : null);
-  if (rawTranscriptArray && rawTranscriptArray.length > 0) {
-    const firstItem = rawTranscriptArray[0];
-    if (firstItem && (firstItem.language_code || firstItem.language || firstItem.lang)) {
-      rawTranscriptArray.forEach(item => {
-        const code = (item.language_code || item.language || item.lang || '').toLowerCase();
-        let list = [];
-        if (item.transcript && Array.isArray(item.transcript.segments)) {
-          list = item.transcript.segments.map(normalizeCue);
-        } else if (Array.isArray(item.transcript)) {
-          list = item.transcript.map(normalizeCue);
-        } else if (Array.isArray(item.segments)) {
-          list = item.segments.map(normalizeCue);
-        } else if (Array.isArray(item.cues)) {
-          list = item.cues.map(normalizeCue);
-        }
-        if (code && list.length > 0) {
-          result.transcripts[code] = list;
-        }
-      });
-    } else if (firstItem && (firstItem.start !== undefined || firstItem.text !== undefined || firstItem.end !== undefined)) {
-      result.transcripts['en'] = rawTranscriptArray.map(normalizeCue);
-    }
-  }
-
-  if (!result.transcripts['en'] && videoObj.transcript && typeof videoObj.transcript === 'object' && !Array.isArray(videoObj.transcript)) {
-    if (Array.isArray(videoObj.transcript.segments)) {
-      result.transcripts['en'] = videoObj.transcript.segments.map(normalizeCue);
-    }
-  }
-
-  // 3. Determine available languages
-  SUPPORTED_SUBTITLE_LANGUAGES.forEach(lang => {
-    const hasTranscript = Array.isArray(result.transcripts[lang.code]) && result.transcripts[lang.code].length > 0;
-    const hasSubtitleUrl = Boolean(result.subtitles[lang.code]);
-    if (hasTranscript || hasSubtitleUrl) {
-      result.availableLanguages.push({
-        ...lang,
-        hasTranscript,
-        hasSubtitleUrl,
-        subtitleUrl: result.subtitles[lang.code] || null
-      });
-    }
-  });
-
-  return result;
-};
-
-const generateTranscriptForVideo = (videoObj, lang = 'en', totalDuration = 180) => {
-  if (!videoObj) return [];
-
-  // Check if extracted cues exist
-  const multi = extractVideoMultilingualData(videoObj);
-  if (multi.transcripts[lang] && multi.transcripts[lang].length > 0) {
-    return multi.transcripts[lang];
-  }
-
-  const rawTitle = (videoObj.title || '').toLowerCase();
-  const rawCat = (videoObj.category || '').toLowerCase();
-  const rawDesc = (videoObj.description || '').toLowerCase();
-  const combined = `${rawTitle} ${rawCat} ${rawDesc}`;
-
-  // Detect subject matter
-  const isJava = combined.includes('java') || combined.includes('demo') || combined.includes('mobile') || combined.includes('telusko') || combined.includes('vd cc') || combined.includes('class') || combined.includes('oop') || combined.includes('static');
-  const isPython = combined.includes('python') || combined.includes('django') || combined.includes('flask') || combined.includes('pandas') || combined.includes('numpy') || combined.includes('ml');
-  const isWeb = combined.includes('react') || combined.includes('javascript') || combined.includes('html') || combined.includes('css') || combined.includes('frontend') || combined.includes('node') || combined.includes('web');
-
-  const getLanguagePhrases = (l) => {
-    if (isJava) {
-      switch (l) {
-        case 'hi':
-          return [
-            "नमस्ते दोस्तों, जावा प्रोग्रामिंग के इस सत्र में आपका स्वागत है।",
-            "आज के इस वीडियो में हम जावा में Classes और Objects के बारे में विस्तार से जानेंगे।",
-            "जैसे कि आप स्क्रीन पर देख सकते हैं, हमने VS Code में Demo.java फाइल खोली हुई है।",
-            "सबसे पहले हम Mobile नाम से एक नई Class बनाना शुरू करते हैं।",
-            "ऑब्जेक्ट ओरिएंटेड प्रोग्रामिंग में क्लास एक खाका यानी Blueprint होती है।",
-            "अब Mobile क्लास के अंदर हमें कुछ Instance Variables घोषित करने होंगे।",
-            "पहला वेरिएबल हम String brand रखेंगे ताकि ब्रांड का नाम स्टोर किया जा सके।",
-            "दूसरा वेरिएबल हम int price रखेंगे जो मोबाइल की कीमत तय करेगा।",
-            "और तीसरा वेरिएबल हम String network जोड़ेंगे जिससे 4G या 5G नेटवर्क पता चले।",
-            "ये सभी वेरिएबल्स हर मोबाइल ऑब्जेक्ट का व्यक्तिगत डेटा स्टोर करेंगे।",
-            "अब नीचे चलकर हम अपनी मुख्य क्लास public class Demo तैयार करते हैं।",
-            "इसके अंदर हम public static void main स्ट्रिंग एरे आर्ग्स लिखेंगे।",
-            "यह मेन मेथड जावा वर्चुअल मशीन का शुरुआती बिंदु यानी Entry Point होता है।",
-            "अब सवाल यह है कि Mobile क्लास से वास्तविक ऑब्जेक्ट कैसे बनाएं?",
-            "ऑब्जेक्ट बनाने के लिए हम जावा में 'new' कीवर्ड का इस्तेमाल करते हैं।",
-            "हम लिखेंगे: Mobile obj1 = new Mobile();",
-            "ऐसा करने पर JVM हीप मेमोरी (Heap Memory) में जगह आवंटित कर देता है।",
-            "अब obj1 उस मेमोरी का Reference Variable बन जाता है।",
-            "आइए पहले ऑब्जेक्ट में डेटा इनिशियलाइज़ करते हैं।",
-            "हम लिखेंगे obj1.brand = 'Apple';",
-            "इसके बाद obj1.price = 1500;",
-            "और obj1.network = '5G';",
-            "अब एक दूसरा ऑब्जेक्ट बनाते हैं ताकि मेमोरी अंतर को समझ सकें।",
-            "हम लिखेंगे: Mobile obj2 = new Mobile();",
-            "दूसरे ऑब्जेक्ट के लिए हम सेट करेंगे obj2.brand = 'Samsung';",
-            "और obj2.price = 1200;",
-            "तथा obj2.network = '5G';",
-            "अब obj1 और obj2 दोनों मेमोरी में स्वतंत्र रूप से मौजूद हैं।",
-            "यदि हम obj1 की कीमत बदलते हैं, तो obj2 पर कोई प्रभाव नहीं पड़ेगा।",
-            "आइए इन्हें System.out.println की मदद से स्क्रीन पर प्रिंट करते हैं।",
-            "हम obj1.brand और obj1.price को कंसोल में आउटपुट करेंगे।",
-            "और ठीक इसी तरह obj2 के ब्रांड और कीमत को भी प्रिंट करेंगे।",
-            "अब टर्मिनल खोलकर जावा कोड को कंपाइल करते हैं।",
-            "हम javac Demo.java रन करेंगे जिससे बाइटकोड तैयार हो सके।",
-            "आप देखेंगे कि कंपाइलर Demo.class और Mobile.class दोनों फाइलें बनाता है।",
-            "अब java Demo कमांड चलाकर प्रोग्राम को एक्सिक्यूट करते हैं।",
-            "टर्मिनल में देखें — दोनों ऑब्जेक्ट्स का अपना अलग आउटपुट दिखाई दे रहा है!",
-            "अब मान लीजिए हमें एक ऐसा वेरिएबल चाहिए जो सभी मोबाइल्स के लिए कॉमन हो?",
-            "जैसे कि हर फोन एक SmartPhone है।",
-            "हर ऑब्जेक्ट में अलग कॉपी बनाने के बजाय हम static कीवर्ड का उपयोग करते हैं।",
-            "जब हम static String name = 'SmartPhone' लिखते हैं...",
-            "तो यह वेरिएबल पूरी क्लास का बन जाता है, किसी एक ऑब्जेक्ट का नहीं।",
-            "यह क्लास मेमोरी एरिया में सिर्फ एक बार लोड होता है।",
-            "स्टैटिक वेरिएबल को कॉल करने के लिए किसी ऑब्जेक्ट की भी आवश्यकता नहीं होती।",
-            "आप सीधे Mobile.name लिखकर इसे एक्सेस कर सकते हैं।",
-            "आइए कोड में Mobile.name प्रिंट करके इसकी पुष्टि करते हैं।",
-            "यदि हम Mobile.name बदलते हैं, तो सभी ऑब्जेक्ट्स में तुरंत बदलाव दिखाई देगा।",
-            "यही Instance Variables और Static Members के बीच का मुख्य अंतर है।",
-            "अपने IDE में इस कोड को अवश्य लिखकर अभ्यास करें।",
-            "अगले वीडियो में हम स्टैटिक मेथड्स और कंस्ट्रक्टर्स को समझेंगे।",
-            "वीडियो देखने के लिए धन्यवाद, और कोडिंग करते रहें!"
-          ];
-        case 'kn':
-          return [
-            "ಎಲ್ಲರಿಗೂ ನಮಸ್ಕಾರ, ಈ ಜಾವಾ ಪ್ರೋಗ್ರಾಮಿಂಗ್ ತರಬೇತಿಗೆ ಸ್ವಾಗತ.",
-            "ಇಂದಿನ ಈ ವಿಡಿಯೋದಲ್ಲಿ ನಾವು ಜಾವಾದಲ್ಲಿ Classes ಮತ್ತು Objects ಬಗ್ಗೆ ಕಲಿಯೋಣ.",
-            "ಪರದೆಯ ಮೇಲೆ ನೀವು ನೋಡುತ್ತಿರುವಂತೆ ನಾವು Demo.java ಫೈಲ್ ತೆರೆದಿದ್ದೇವೆ.",
-            "ಮೊದಲು ನಾವು Mobile ಹೆಸರಿನ ಹೊಸ Class ರಚಿಸಲು ಪ್ರಾರಂಭಿಸೋಣ.",
-            "ಆಬ್ಜೆಕ್ಟ್ ಓರಿಯೆಂಟೆಡ್ ಪ್ರೋಗ್ರಾಮಿಂಗ್‌ನಲ್ಲಿ Class ಒಂದು ನೀಲನಕ್ಷೆ (Blueprint).",
-            "ಈಗ Mobile ಕ್ಲಾಸ್‌ನಲ್ಲಿ ಕೆಲವು Instance Variables ಘೋಷಿಸೋಣ.",
-            "ಮೊದಲಿಗೆ String brand ಫೋನ್ ಬ್ರಾಂಡ್ ಹೆಸರನ್ನು ಸಂಗ್ರಹಿಸಲು.",
-            "ಮುಂದೆ int price ಮೊಬೈಲ್ ಬೆಲೆಯನ್ನು ನಿಗದಿಪಡಿಸಲು.",
-            "ಮತ್ತು String network 4G ಅಥವಾ 5G ನೆಟ್‌ವರ್ಕ್ ಸೂಚಿಸಲು.",
-            "ಈಗ ನಮ್ಮ ಮುಖ್ಯ ಕ್ಲಾಸ್ public class Demo ಸಿದ್ಧಪಡಿಸೋಣ.",
-            "ಇದರೊಳಗೆ public static void main ವಿಧಾನವನ್ನು ಬರೆಯುತ್ತೇವೆ.",
-            "ಈ main ವಿಧಾನವು JVM ನ ಆರಂಭಿಕ ಹಂತವಾಗಿದೆ (Entry Point).",
-            "ಈಗ Mobile ಕ್ಲಾಸ್‌ನಿಂದ ಆಬ್ಜೆಕ್ಟ್ ಅನ್ನು ಹೇಗೆ ರಚಿಸುವುದು?",
-            "ನಾವು 'new' ಕೀವರ್ಡ್ ಬಳಸುತ್ತೇವೆ: Mobile obj1 = new Mobile();",
-            "ಇದು JVM ಹೀಪ್ ಮೆಮೊರಿಯಲ್ಲಿ ಸ್ಥಳಾವಕಾಶವನ್ನು ಕಾಯ್ದಿರಿಸುತ್ತದೆ.",
-            "obj1 ಆ ಮೆಮೊರಿಯ ರೆಫರೆನ್ಸ್ ವೇರಿಯೇಬಲ್ ಆಗಿದೆ.",
-            "ಈಗ ಮೊದಲ ಆಬ್ಜೆಕ್ಟ್‌ಗೆ ಡೇಟಾ ನೀಡೋಣ: obj1.brand = 'Apple';",
-            "ನಂತರ obj1.price = 1500 ಮತ್ತು obj1.network = '5G';",
-            "ಈಗ ಎರಡನೇ ಆಬ್ಜೆಕ್ಟ್ ರಚಿಸೋಣ: Mobile obj2 = new Mobile();",
-            "obj2.brand = 'Samsung' ಮತ್ತು obj2.price = 1200 ಸೆಟ್ ಮಾಡೋಣ.",
-            "ಈಗ obj1 ಮತ್ತು obj2 ಮೆಮೊರಿಯಲ್ಲಿ ಸ್ವತಂತ್ರವಾಗಿ ಅಸ್ತಿತ್ವದಲ್ಲಿವೆ.",
-            "ನಾವು obj1 ಬೆಲೆಯನ್ನು ಬದಲಾಯಿಸಿದರೆ, obj2 ಮೇಲೆ ಯಾವುದೇ ಪರಿಣಾಮ ಬೀರುವುದಿಲ್ಲ.",
-            "ಇವುಗಳನ್ನು System.out.println ಮೂಲಕ ಪರದೆಯ ಮೇಲೆ ಪ್ರಿಂಟ್ ಮಾಡೋಣ.",
-            "ಟರ್ಮಿನಲ್‌ನಲ್ಲಿ javac Demo.java ರನ್ ಮಾಡಿ ಕಂಪೈಲ್ ಮಾಡೋಣ.",
-            "ಈಗ java Demo ಕಮಾಂಡ್ ಮೂಲಕ ಪ್ರೋಗ್ರಾಂ ರನ್ ಮಾಡಿ.",
-            "ಎರಡೂ ಆಬ್ಜೆಕ್ಟ್‌ಗಳು ತಮ್ಮದೇ ಆದ ಔಟ್‌ಪುಟ್ ತೋರಿಸುತ್ತಿವೆ!",
-            "ಎಲ್ಲಾ ಫೋನ್‌ಗಳಿಗೂ ಸಾಮಾನ್ಯವಾದ ವೇರಿಯೇಬಲ್ ಬೇಕಾದಾಗ static ಕೀವರ್ಡ್ ಬಳಸುತ್ತೇವೆ.",
-            "static String name = 'SmartPhone' ಎಂದು ಘೋಷಿಸಿದಾಗ...",
-            "ಈ ವೇರಿಯೇಬಲ್ ಕ್ಲಾಸ್‌ಗೆ ಸೇರುತ್ತದೆ, ಪ್ರತ್ಯೇಕ ಆಬ್ಜೆಕ್ಟ್‌ಗಲ್ಲ.",
-            "ಇದನ್ನು ನೇರವಾಗಿ Mobile.name ಎಂದು ಕರೆಯಬಹುದು.",
-            "ಇದು Instance Variables ಮತ್ತು Static Members ನಡುವಿನ ಮುಖ್ಯ ವ್ಯತ್ಯಾಸವಾಗಿದೆ.",
-            "ಧನ್ಯವಾದಗಳು, ಮುಂದಿನ ವಿಡಿಯೋದಲ್ಲಿ static methods ಕಲಿಯೋಣ!"
-          ];
-        case 'te':
-          return [
-            "అందరికీ నమస్కారం, ఈ జావా ప్రోగ్రామింగ్ ట్యుటోరియల్‌కి స్వాగతం.",
-            "ఈ వీడియోలో మనం జావాలో Classes మరియు Objects గురించి వివరంగా తెలుసుకుందాం.",
-            "స్క్రీన్‌పై మీరు చూస్తున్నట్లుగా మనం Demo.java ఫైల్ ఓపెన్ చేశాము.",
-            "ముందుగా Mobile అనే పేరుతో కొత్త Class ని క్రియేట్ చేద్దాం.",
-            "ఆబ్జెక్ట్ ఓరియెంటెడ్ ప్రోగ್ರಾమింగ్‌లో Class అనేది ఒక బ్లూప్రింట్ లాంటిది.",
-            "ఇప్పుడు Mobile క్లాస్ లోపల కొన్ని Instance Variables ని డిక్లేర్ చేద్దాం.",
-            "మొదటగా String brand ఫోన్ బ్రాండ్ పేరును స్టోర్ చేయడానికి.",
-            "తర్వాత int price మొబైల్ ధరను నిర్ణయించడానికి.",
-            "మరియు String network 4G లేదా 5G నెట్‌వర్క్ తెలపడానికి.",
-            "ఇప్పుడు మన ప్రధాన క్లాస్ public class Demo ని తయారుచేద్దాం.",
-            "దీనిలో public static void main మెథడ్ రాస్తాము.",
-            "ఈ main మెథడ్ JVM అప్లికేషన్ ప్రారంభ బిందువు (Entry Point).",
-            "ఇప్పుడు Mobile క్లాస్ నుండి ఆబ్జెక్ట్‌ను ఎలా క్రియేట్ చేయాలి?",
-            "మనం 'new' కీవర్డ్ ఉపయోగిస్తాము: Mobile obj1 = new Mobile();",
-            "దీని ద్వారా JVM హీప్ మెమరీలో స్థలాన్ని కేటాయిస్తుంది.",
-            "obj1 ఆ మెమరీకి రిఫరెన్స్ వేరియబుల్‌గా మారుతుంది.",
-            "మొదటి ఆబ్జెక్ట్‌కి డేటా ఇద్దాం: obj1.brand = 'Apple';",
-            "తర్వాత obj1.price = 1500 మరియు obj1.network = '5G';",
-            "ఇప్పుడు రెండవ ఆబ్జెక్ట్ క్రియేట్ చేద్దాం: Mobile obj2 = new Mobile();",
-            "obj2.brand = 'Samsung' మరియు obj2.price = 1200 సెట్ చేద్దాం.",
-            "ఇప్పుడు obj1 మరియు obj2 మెమరీలో స్వతంత్రంగా ఉన్నాయి.",
-            "మనం obj1 ధరను మార్చినా, obj2 పై ఎలాంటి ప్రభావం ఉండదు.",
-            "వీటిని System.out.println ఉపయోగించి ప్రింట్ చేద్దాం.",
-            "టెర్మినల్‌లో javac Demo.java రన్ చేసి కంపైల్ చేద్దాం.",
-            "ఇప్పుడు java Demo కమాండ్ ద్వారా ప్రోగ్రామ్ ఎగ్జిక్యూట్ చేయండి.",
-            "అన్ని ఫోన్‌లకు కామన్‌గా ఉండే వేరియబుల్ కోసం static కీవర్డ్ ఉపయోగిస్తాము.",
-            "static String name = 'SmartPhone' అని రాసినప్పుడు...",
-            "ఈ వేరియబుల్ క్లాస్‌కి చెందుతుంది, ఏ ఒక్క ఆబ్జెక్ట్‌కి మాత్రమే కాదు.",
-            "దీనిని నేరుగా Mobile.name అని కాల్ చేయవచ్చు.",
-            "ఇది Instance Variables మరియు Static Members మధ్య ఉన్న ముఖ్యమైన తేడా.",
-            "వీడియో చూసినందుకు ధన్యవాదాలు, హ్యాపీ కోడింగ్!"
-          ];
-        case 'en':
-        default:
-          return [
-            "Hello everyone, welcome back to this programming tutorial.",
-            "In this session, we are going to dive deep into Classes and Objects in Java.",
-            "As you can see on the screen, we have our editor open with Demo.java.",
-            "Let's begin by defining a class called Mobile.",
-            "Remember, in object-oriented programming, a class is like a blueprint for objects.",
-            "Inside the Mobile class, we need some instance variables.",
-            "First, let's declare String brand to store the phone brand name.",
-            "Next, let's declare int price for the cost of the mobile device.",
-            "And let's add String network to specify 4G or 5G connectivity.",
-            "Now, these variables will hold the properties of each mobile object.",
-            "Let's move below the Mobile class and create our driver class, Demo.",
-            "Inside Demo, we write public static void main String array args.",
-            "This main method is where the JVM begins execution of our application.",
-            "Now, how do we create an actual object from our Mobile class?",
-            "We use the new keyword to instantiate an object in memory.",
-            "Let's write: Mobile obj1 = new Mobile();",
-            "What happens here is that memory is dynamically allocated inside the JVM heap.",
-            "Now obj1 is a reference variable pointing to that newly allocated object.",
-            "Let's initialize the values for this first object.",
-            "We can write obj1.brand = \"Apple\";",
-            "Then obj1.price = 1500;",
-            "And obj1.network = \"5G\";",
-            "Now, let's create a second mobile object to see how state differs.",
-            "We write Mobile obj2 = new Mobile();",
-            "For this second object, let's set obj2.brand = \"Samsung\";",
-            "And obj2.price = 1200;",
-            "Let's also set obj2.network = \"5G\";",
-            "Now both obj1 and obj2 exist independently in memory.",
-            "If we change the price of obj1, obj2 is completely unaffected.",
-            "Let's print these out using System.out.println.",
-            "We can print obj1.brand plus a colon plus obj1.price.",
-            "And similarly for obj2: obj2.brand and obj2.price.",
-            "Let's open the terminal and compile our Java source code.",
-            "We run javac Demo.java to generate the bytecode.",
-            "You'll notice that the compiler creates Demo.class and Mobile.class.",
-            "Now let's run the program using java Demo.",
-            "Look at the terminal output — each object prints its own separate values!",
-            "Now, what if we want a property that is common to all mobiles?",
-            "For example, every phone here is a SmartPhone.",
-            "Instead of creating a separate copy in every object, we use static.",
-            "When we declare static String name = \"SmartPhone\";",
-            "This variable belongs to the class itself, not individual instances.",
-            "It is stored in the special class memory area, loaded only once.",
-            "To access a static variable, you don't even need an object reference.",
-            "You can simply refer to it as Mobile.name directly.",
-            "Let's test this in our code and print Mobile.name.",
-            "If we change Mobile.name, it reflects across all objects immediately.",
-            "That is the fundamental difference between instance and static members in Java.",
-            "Make sure to practice writing this in your IDE to get hands-on experience.",
-            "In the next video, we will explore static methods and constructors.",
-            "Thank you for watching, and happy coding!"
-          ];
-      }
-    } else if (isPython) {
-      return [
-        "Welcome to this Python programming session.",
-        "In this lesson, we will explore fundamental data structures and algorithmic workflows.",
-        "Let's inspect how functions and classes are declared in Python.",
-        "Notice how dynamic typing and indentation make code clear and readable.",
-        "We can define our functions with descriptive arguments and return values.",
-        "Let's step through an interactive test in the terminal.",
-        "Notice the execution flow and performance characteristics.",
-        "Writing modular, reusable Python functions is essential for scalable applications.",
-        "Review the key takeaways and practice in your local development environment."
-      ];
-    } else if (isWeb) {
-      return [
-        "Welcome to this modern web development lesson.",
-        "In this session, we will break down frontend component architecture and state management.",
-        "Notice how reactive state triggers UI updates smoothly without full page reloads.",
-        "Let's look at event handlers, API integration, and rendering workflows.",
-        "Best practices include maintaining clean separation of concerns and responsive layouts.",
-        "Test your code across different viewport sizes and inspect console logs.",
-        "In the next chapter, we will build out complete interactive interfaces."
-      ];
-    } else {
-      return [
-        `Welcome to this lesson on "${videoObj.title || 'Course Lesson'}".`,
-        "In this session, we will explore the foundational principles and key techniques step by step.",
-        "Let's examine the core architecture and see why this pattern is adopted across the industry.",
-        "Notice how each step is logically structured for clarity and maintainability.",
-        "Now let's look at a practical demonstration of this implementation.",
-        "Key takeaways include writing clean, modular code and optimizing performance.",
-        "Review the summary points below and test your knowledge in the chapter assessment."
-      ];
-    }
-  };
-
-  const phrases = getLanguagePhrases(lang);
-  const dur = Math.max(30, Number(totalDuration) || 180);
-  const phraseDuration = 2.2;
-  const totalCuesCount = Math.max(phrases.length, Math.ceil(dur / phraseDuration));
-
-  const cues = [];
-  for (let i = 0; i < totalCuesCount; i++) {
-    const start = Math.round(i * phraseDuration * 10) / 10;
-    const end = Math.round((i + 1) * phraseDuration * 10) / 10;
-    const text = phrases[i % phrases.length];
-    cues.push({
-      id: i + 1,
-      start,
-      end,
-      speaker: 'Instructor',
-      text
-    });
-  }
-  return cues;
-};
+import {
+  parseWebVTT,
+  extractVideoMultilingualData,
+  resolveTranscriptCues
+} from '../utils/transcriptUtils';
+import logger from '../utils/logger';
 
 const VideoWatch = () => {
   const { id } = useParams();
@@ -544,7 +121,7 @@ const VideoWatch = () => {
   }, []);
   const videoRef = useRef(null);
   const trackingIntervalRef = useRef(null);
-  const [lastPositionLoaded, setLastPositionLoaded] = useState(false);
+  const [, setLastPositionLoaded] = useState(false);
   const [savedPositionText, setSavedPositionText] = useState('');
 
   // Playback detailed analytics tracking
@@ -568,7 +145,7 @@ const VideoWatch = () => {
 
   useEffect(() => {
     videoRefData.current = video;
-    if (videoRef.current && video) {
+    if (videoRef.current && resolveVideoUrl(video, offlineBlobUrl)) {
       videoRef.current.load();
       setIsPlaying(true);
       videoRef.current.play().catch(err => {
@@ -576,7 +153,7 @@ const VideoWatch = () => {
         setIsPlaying(false);
       });
     }
-  }, [video]);
+  }, [video, offlineBlobUrl]);
 
   const [ipAddress, setIpAddress] = useState('127.0.0.1');
   const sessionStartedAtRef = useRef(new Date().toISOString());
@@ -714,8 +291,8 @@ const VideoWatch = () => {
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
   const [audioCurrentTime, setAudioCurrentTime] = useState(0);
   const [audioDuration, setAudioDuration] = useState(0);
-  const [audioVolume, setAudioVolume] = useState(1.0);
-  const [isAudioMuted, setIsAudioMuted] = useState(false);
+  const [audioVolume] = useState(1.0);
+  const [isAudioMuted] = useState(false);
   const [audioPlaybackRate, setAudioPlaybackRate] = useState(1.0);
   const audioRef = useRef(null);
   const [resourceFilter, setResourceFilter] = useState('all'); // 'all' | 'audio' | 'pdf' | 'other'
@@ -733,7 +310,7 @@ const VideoWatch = () => {
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewViewerMode, setPreviewViewerMode] = useState('auto'); // 'auto' | 'pdf' | 'text' | 'gview'
   const [previewCopied, setPreviewCopied] = useState(false);
-  const [previewFetchError, setPreviewFetchError] = useState(null);
+  const [, setPreviewFetchError] = useState(null);
 
   const resolveResourceUrl = (url) => {
     if (!url || url === '#' || typeof url !== 'string') return '';
@@ -741,7 +318,12 @@ const VideoWatch = () => {
     if (decryptIfNeeded) {
       clean = decryptIfNeeded(clean);
     } else if (decryptUrl && !clean.startsWith('http') && !clean.startsWith('/') && !clean.startsWith('blob:') && !clean.startsWith('data:')) {
-      try { clean = decryptUrl(clean); } catch (e) {}
+      try {
+        clean = decryptUrl(clean);
+      } catch (error) {
+        logger.error('URL decryption failed:', error);
+        toast.error('Unable to process the requested URL. Please try again.');
+      }
     }
     return getAssetUrl(clean);
   };
@@ -749,9 +331,6 @@ const VideoWatch = () => {
   // Inspect and load document preview (handles PDF Blob, plain text, VTT, SRT, JSON)
   useEffect(() => {
     if (!docPreviewModal.isOpen || !docPreviewModal.fileUrl) {
-      if (previewBlobUrl) {
-        URL.revokeObjectURL(previewBlobUrl);
-      }
       setPreviewBlobUrl('');
       setPreviewTextContent(null);
       setPreviewLoading(false);
@@ -761,14 +340,17 @@ const VideoWatch = () => {
     }
 
     let isMounted = true;
+    let createdObjectUrl = null;
     const url = docPreviewModal.fileUrl;
+    const modalFileType = docPreviewModal.fileType || '';
+    const modalTitle = docPreviewModal.title || '';
     setPreviewLoading(true);
     setPreviewFetchError(null);
     setPreviewTextContent(null);
     setPreviewViewerMode('auto');
 
     // If it's an image
-    const isImg = /\.(png|jpe?g|webp|gif|svg)(\?.*)?$/i.test(url) || (docPreviewModal.fileType || '').toLowerCase().includes('image');
+    const isImg = /\.(png|jpe?g|webp|gif|svg)(\?.*)?$/i.test(url) || modalFileType.toLowerCase().includes('image');
     if (isImg) {
       setPreviewLoading(false);
       return;
@@ -788,6 +370,7 @@ const VideoWatch = () => {
         if (isPdfMagic) {
           const blobPdf = new Blob([blob], { type: 'application/pdf' });
           const objUrl = URL.createObjectURL(blobPdf);
+          createdObjectUrl = objUrl;
           setPreviewBlobUrl(objUrl);
           setPreviewViewerMode('pdf');
         } else if (
@@ -800,7 +383,7 @@ const VideoWatch = () => {
           url.includes('.srt') || 
           url.includes('.json') || 
           url.includes('.csv') ||
-          (docPreviewModal.title || '').toLowerCase().includes('transcript') ||
+          modalTitle.toLowerCase().includes('transcript') ||
           !isPdfMagic
         ) {
           const text = await blob.text();
@@ -808,6 +391,7 @@ const VideoWatch = () => {
           setPreviewViewerMode('text');
         } else {
           const objUrl = URL.createObjectURL(blob);
+          createdObjectUrl = objUrl;
           setPreviewBlobUrl(objUrl);
         }
         setPreviewLoading(false);
@@ -822,31 +406,33 @@ const VideoWatch = () => {
 
     return () => {
       isMounted = false;
+      if (createdObjectUrl) {
+        URL.revokeObjectURL(createdObjectUrl);
+      }
     };
-  }, [docPreviewModal.isOpen, docPreviewModal.fileUrl]);
+  }, [docPreviewModal.isOpen, docPreviewModal.fileUrl, docPreviewModal.fileType, docPreviewModal.title]);
 
   // Extract multilingual subtitles & transcripts from video object
   const multilingualData = React.useMemo(() => {
     return extractVideoMultilingualData(video);
   }, [video]);
 
-  // Available languages list
+  // Available languages list (only languages returned by the server)
   const availableLanguages = React.useMemo(() => {
-    return multilingualData.availableLanguages.length > 0
-      ? multilingualData.availableLanguages
-      : SUPPORTED_SUBTITLE_LANGUAGES;
+    return multilingualData.availableLanguages;
   }, [multilingualData]);
 
-  // Synchronized transcript cues derived from video, active language and duration
+  // Synchronized transcript cues derived strictly from server transcript or fetched WebVTT data
   const transcriptCues = React.useMemo(() => {
-    if (multilingualData.transcripts[subtitleLang] && multilingualData.transcripts[subtitleLang].length > 0) {
-      return multilingualData.transcripts[subtitleLang];
+    return resolveTranscriptCues(multilingualData, fetchedVttTranscripts, subtitleLang);
+  }, [multilingualData, fetchedVttTranscripts, subtitleLang]);
+
+  // Clear stale active cue when transcript is unavailable for current lesson/language
+  useEffect(() => {
+    if (!transcriptCues || transcriptCues.length === 0) {
+      setActiveCue(null);
     }
-    if (fetchedVttTranscripts[subtitleLang] && fetchedVttTranscripts[subtitleLang].length > 0) {
-      return fetchedVttTranscripts[subtitleLang];
-    }
-    return generateTranscriptForVideo(video, subtitleLang, duration || video?.duration || 180);
-  }, [multilingualData, fetchedVttTranscripts, video, subtitleLang, duration]);
+  }, [transcriptCues]);
 
   // On-demand WebVTT fetcher if subtitle URL exists but transcript JSON is missing
   useEffect(() => {
@@ -871,8 +457,6 @@ const VideoWatch = () => {
       const src = resolveResourceUrl(rawUrl);
       if (src) {
         audioRef.current.src = src;
-        audioRef.current.playbackRate = audioPlaybackRate;
-        audioRef.current.volume = isAudioMuted ? 0 : audioVolume;
         audioRef.current.load();
         audioRef.current.play().then(() => {
           setIsAudioPlaying(true);
@@ -883,6 +467,13 @@ const VideoWatch = () => {
       }
     }
   }, [activeAudioResource]);
+
+  useEffect(() => {
+    if (audioRef.current) {
+      audioRef.current.playbackRate = audioPlaybackRate;
+      audioRef.current.volume = isAudioMuted ? 0 : audioVolume;
+    }
+  }, [activeAudioResource, audioPlaybackRate, audioVolume, isAudioMuted]);
 
   // Auto-scroll active cue into view in transcript panel
   useEffect(() => {
@@ -902,6 +493,8 @@ const VideoWatch = () => {
           if (transcriptCues && transcriptCues.length > 0) {
             const match = transcriptCues.find(c => cur >= c.start && cur < c.end);
             setActiveCue(prev => (prev?.id !== match?.id ? (match || null) : prev));
+          } else {
+            setActiveCue(prev => (prev !== null ? null : prev));
           }
         }
       }, 250);
@@ -911,13 +504,19 @@ const VideoWatch = () => {
     };
   }, [isPlaying, transcriptCues]);
 
+  const saveProgressRef = useRef(null);
+  saveProgressRef.current = saveProgress;
+  const fetchVideoRef = useRef(null);
+  const handlePlayPauseRef = useRef(null);
+  const handleMuteToggleRef = useRef(null);
+
   useEffect(() => {
     let interval = null;
     if (isPlaying) {
       interval = setInterval(() => {
         trackingDataRef.current.watchTime += 1;
         if (trackingDataRef.current.watchTime > 0 && trackingDataRef.current.watchTime % 10 === 0) {
-          saveProgress();
+          saveProgressRef.current?.();
         }
       }, 1000);
     }
@@ -927,7 +526,6 @@ const VideoWatch = () => {
   }, [isPlaying]);
 
   // YouTube metadata engagement states
-  const [isSubscribed, setIsSubscribed] = useState(false);
   const [isLiked, setIsLiked] = useState(false);
   const [likesCount, setLikesCount] = useState(0);
   const [isDisliked, setIsDisliked] = useState(false);
@@ -936,13 +534,15 @@ const VideoWatch = () => {
     setIsPlaying(false);
     setCurrentTime(0);
     setDuration(0);
-    fetchVideoAndRecommendations(location.state?.video);
+    fetchVideoRef.current?.(location.state?.video);
     setLastPositionLoaded(false);
     setSavedPositionText('');
+    const trackingIntervalHandle = trackingIntervalRef.current;
+    const videoEl = videoRef.current;
     
     return () => {
-      clearInterval(trackingIntervalRef.current);
-      saveProgress(true, false);
+      clearInterval(trackingIntervalHandle);
+      saveProgressRef.current?.(true, false);
       
       const activeVid = videoRefData.current || location.state?.video;
       const activeCourse = location.state?.course;
@@ -951,8 +551,8 @@ const VideoWatch = () => {
       const vidId = idRef.current || id || activeVid?.id;
 
       if (currentTimeRef.current >= 1 && vidId) {
-        const unmountPos = Math.round(videoRef.current ? videoRef.current.currentTime : (currentTimeRef.current || 0));
-        const unmountDur = Math.round(videoRef.current ? (videoRef.current.duration || activeVid?.duration || 300) : (activeVid?.duration || 300));
+        const unmountPos = Math.round(videoEl ? videoEl.currentTime : (currentTimeRef.current || 0));
+        const unmountDur = Math.round(videoEl ? (videoEl.duration || activeVid?.duration || 300) : (activeVid?.duration || 300));
         const unmountPct = Math.min(100, Math.round((unmountPos / (unmountDur || 1)) * 100));
         const unmountComplete = unmountPct >= 90;
 
@@ -985,10 +585,10 @@ const VideoWatch = () => {
       switch (e.key.toLowerCase()) {
         case ' ':
           e.preventDefault();
-          handlePlayPause();
+          handlePlayPauseRef.current?.();
           break;
         case 'm':
-          handleMuteToggle();
+          handleMuteToggleRef.current?.();
           break;
         case 'c':
           setSubtitlesEnabled(prev => !prev);
@@ -1026,6 +626,7 @@ const VideoWatch = () => {
 
   const fetchVideoAndRecommendations = async (passedVideo = null) => {
     setLoading(true);
+    setError('');
     try {
       // Ensure course data is loaded if missing or if navigating via courseId/retake
       let currentCourse = location.state?.course || courseState;
@@ -1077,39 +678,47 @@ const VideoWatch = () => {
 
       if (!videoData) {
         try {
-          videoData = await api.videos.get(id);
+          const apiRes = await api.videos.get(id);
+          const candidate =
+            apiRes && typeof apiRes === 'object' && !Array.isArray(apiRes)
+              ? apiRes.video || apiRes.data || apiRes
+              : null;
+          if (
+            candidate &&
+            typeof candidate === 'object' &&
+            !Array.isArray(candidate) &&
+            (candidate.id || candidate.title || resolveVideoUrl(candidate))
+          ) {
+            videoData = candidate;
+          }
         } catch (apiError) {
-          logger.warn("Could not load video details from API, using state or fallback", apiError);
+          logger.error('Could not load video details from API:', apiError);
+          setVideo(null);
+          setError(t('watch.loadError', 'Failed to load lesson details. Please try again.'));
+          return;
         }
       }
 
-      if (!videoData) {
-        videoData = {
-          id: id,
-          title: `Course Lesson ${id}`,
-          thumbnail: 'https://images.unsplash.com/photo-1516321318423-f06f85e504b3?w=600&auto=format&fit=crop&q=60',
-          category: 'Technology',
-          video_url: getAssetUrl('/uploads/video-1783160868201-113435163.mp4'),
-          videoUrl: getAssetUrl('/uploads/video-1783160868201-113435163.mp4'),
-          description: 'Streaming lesson player.'
-        };
-      } else {
-        if (!videoData.videoUrl && videoData.video_url) {
-          videoData.videoUrl = videoData.video_url;
-        }
-        if (!videoData.video_url && videoData.videoUrl) {
-          videoData.video_url = videoData.videoUrl;
-        }
-        if (!videoData.thumbnail && videoData.thumbnailUrl) {
-          videoData.thumbnail = videoData.thumbnailUrl;
-        }
+      if (!videoData || typeof videoData !== 'object') {
+        setVideo(null);
+        setError(t('watch.notFoundError', 'Lesson details are unavailable or could not be found.'));
+        return;
+      }
+
+      if (!videoData.videoUrl && videoData.video_url) {
+        videoData.videoUrl = videoData.video_url;
+      }
+      if (!videoData.video_url && videoData.videoUrl) {
+        videoData.video_url = videoData.videoUrl;
+      }
+      if (!videoData.thumbnail && videoData.thumbnailUrl) {
+        videoData.thumbnail = videoData.thumbnailUrl;
       }
 
       setVideo(videoData);
       setLikesCount(videoData.views ? Math.round(videoData.views * 0.12) : 12);
       setIsLiked(false);
       setIsDisliked(false);
-      setIsSubscribed(false);
 
       // Fetch watch history
       const history = await api.videos.getHistory().catch(() => []);
@@ -1146,6 +755,7 @@ const VideoWatch = () => {
       setLoading(false);
     }
   };
+  fetchVideoRef.current = fetchVideoAndRecommendations;
 
   // Track actually completed lesson IDs
   const [completedLessonIds, setCompletedLessonIds] = useState(() => {
@@ -1407,9 +1017,7 @@ const VideoWatch = () => {
   // Chapter Quiz Assessment Hook
   const {
     quizModal,
-    setQuizModal,
     earnedCertificate,
-    setEarnedCertificate,
     triggerQuizForChapter,
     handleSelectOption,
     handleTextAnswer,
@@ -1417,6 +1025,7 @@ const VideoWatch = () => {
     handleNextQuizQuestion,
     handleCloseQuizModal,
     handleRetakeQuiz,
+    handleRetryQuiz,
     handleSubmitQuiz
   } = useVideoQuiz({
     authUser: currentUser,
@@ -1631,7 +1240,7 @@ const VideoWatch = () => {
       }
 
       const quizObj = findQuizForChapter(chapId, activeCourse);
-      const hasChapterQuiz = Boolean(quizObj || activeCourse?.quizzes);
+      const hasChapterQuiz = Boolean(quizObj);
 
       if (nextPlayableInChap) {
         // Next playable video in this chapter found -> advance to it
@@ -1643,8 +1252,10 @@ const VideoWatch = () => {
         // No quiz for this chapter -> Advance directly to next playable lesson/chapter!
         navigateToNextLessonOrChapter(chapId);
       }
-    } else {
+    } else if (findQuizForChapter(chapId, activeCourse)) {
       triggerQuizForChapter(chapId, cId, activeCourse);
+    } else {
+      navigateToNextLessonOrChapter(chapId);
     }
   };
 
@@ -1676,6 +1287,7 @@ const VideoWatch = () => {
       }
     }
   };
+  handlePlayPauseRef.current = handlePlayPause;
 
   const handleSeek = (seconds) => {
     if (videoRef.current) {
@@ -1709,6 +1321,7 @@ const VideoWatch = () => {
       }
     }
   };
+  handleMuteToggleRef.current = handleMuteToggle;
 
   const handleQualityChange = (newQuality) => {
     setQuality(newQuality);
@@ -1771,6 +1384,8 @@ const VideoWatch = () => {
       if (transcriptCues && transcriptCues.length > 0) {
         const match = transcriptCues.find(c => cur >= c.start && cur < c.end);
         setActiveCue(match || null);
+      } else {
+        setActiveCue(null);
       }
     }
   };
@@ -1784,6 +1399,8 @@ const VideoWatch = () => {
       if (transcriptCues && transcriptCues.length > 0) {
         const match = transcriptCues.find(c => targetSeconds >= c.start && targetSeconds < c.end);
         setActiveCue(match || null);
+      } else {
+        setActiveCue(null);
       }
       if (!isPlaying) {
         videoRef.current.play().catch(e => logger.debug(e));
@@ -1888,6 +1505,9 @@ const VideoWatch = () => {
     URL.revokeObjectURL(url);
   };
 
+  const getCourseChaptersRef = useRef(getCourseChapters);
+  getCourseChaptersRef.current = getCourseChapters;
+
   // Resolve chapter learning aids & resources for current video/chapter
   const currentChapterResources = React.useMemo(() => {
     const activeCourse = location.state?.course || video?.course;
@@ -1897,7 +1517,7 @@ const VideoWatch = () => {
 
     let resList = [];
     if (activeCourse) {
-      const chapters = getCourseChapters(activeCourse);
+      const chapters = getCourseChaptersRef.current(activeCourse);
       const currentChap = chapters.find(c => 
         (chapId !== undefined && chapId !== null && String(c.id) === String(chapId)) ||
         (chapTitle && String(c.title).toLowerCase() === String(chapTitle).toLowerCase())
@@ -2041,23 +1661,6 @@ const VideoWatch = () => {
     }
   };
 
-  const handleAudioVolumeChange = (vol) => {
-    const clamped = Math.max(0, Math.min(1, vol));
-    setAudioVolume(clamped);
-    if (clamped > 0) setIsAudioMuted(false);
-    if (audioRef.current) {
-      audioRef.current.volume = clamped;
-    }
-  };
-
-  const handleAudioMuteToggle = () => {
-    if (audioRef.current) {
-      const nextMuted = !isAudioMuted;
-      setIsAudioMuted(nextMuted);
-      audioRef.current.muted = nextMuted;
-    }
-  };
-
   const handleAudioSpeedChange = (speed) => {
     setAudioPlaybackRate(speed);
     if (audioRef.current) {
@@ -2109,7 +1712,11 @@ const VideoWatch = () => {
 
   const handleCloseDocPreview = () => {
     if (previewBlobUrl) {
-      try { URL.revokeObjectURL(previewBlobUrl); } catch (e) {}
+      try {
+        URL.revokeObjectURL(previewBlobUrl);
+      } catch (error) {
+        logger.warn('Failed to revoke document preview blob URL:', error);
+      }
     }
     setDocPreviewModal(prev => ({ ...prev, isOpen: false }));
     setPreviewBlobUrl('');
@@ -2181,15 +1788,6 @@ const VideoWatch = () => {
     const mins = Math.floor(timeInSeconds / 60);
     const secs = Math.floor(timeInSeconds % 60);
     return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
-  };
-
-  const isCurrentVideoLocked = () => {
-    if (!video) return false;
-    if (userPlan !== '1') return false;
-
-    const vis = video.visibility ?? video.visibility_id ?? video.is_private ?? video.isPrivate ?? location.state?.course?.visibility ?? location.state?.course?.visibility_id;
-    const visStr = String(vis || '').toLowerCase();
-    return visStr === '2' || visStr === 'private' || vis === true || vis === 2;
   };
 
   const [savingWatchLater, setSavingWatchLater] = useState(false);
@@ -2328,8 +1926,12 @@ const VideoWatch = () => {
     if (!video) return;
     try {
       setShowDownloadMenu(false);
+      const targetUrl = srcUrl || resolveVideoUrl(video, offlineBlobUrl);
+      if (!targetUrl) {
+        toast.error('Video media is unavailable for offline saving.');
+        return;
+      }
       setOfflineDownloadProgress(1);
-      const targetUrl = srcUrl || video?.videoUrl || video?.video_url;
       await offlineStorage.saveVideo(
         {
           id,
@@ -2359,7 +1961,9 @@ const VideoWatch = () => {
           thumbnail: video?.thumbnail || video?.thumbnailUrl || video?.thumbnail_url || '',
           video_url: targetUrl
         });
-      } catch (e) {}
+      } catch (error) {
+        logger.warn('Failed to record offline download activity on server:', error);
+      }
       toast.success('Video saved for offline playback! You can watch it anytime from the Downloads tab without internet.');
     } catch (err) {
       console.error('Offline save error:', err);
@@ -2398,8 +2002,11 @@ const VideoWatch = () => {
     }
     try {
       setShowDownloadMenu(false);
-      const videoUrl = srcUrl || video?.videoUrl || video?.video_url;
-      if (!videoUrl) return;
+      const videoUrl = srcUrl || resolveVideoUrl(video, offlineBlobUrl);
+      if (!videoUrl) {
+        toast.error('Video media is unavailable for download.');
+        return;
+      }
 
       const response = await fetch(videoUrl);
       const blob = await response.blob();
@@ -2421,102 +2028,149 @@ const VideoWatch = () => {
       });
     } catch (e) {
       logger.warn('Direct blob download fallback:', e);
-      window.open(srcUrl || video?.videoUrl || video?.video_url, '_blank');
+      const fallbackDownloadUrl = srcUrl || resolveVideoUrl(video, offlineBlobUrl);
+      if (fallbackDownloadUrl) {
+        window.open(fallbackDownloadUrl, '_blank');
+      } else {
+        toast.error('Video media is unavailable for download.');
+      }
     }
   };
 
   if (loading) return <div style={{ color: 'var(--text-secondary)', textAlign: 'center', padding: '100px' }}>{t('admin.loading')}</div>;
-  if (error || !video) return <div style={{ color: '#ef4444', textAlign: 'center', padding: '100px' }}>{error || 'Video not found'}</div>;
+  if (error || !video) {
+    return (
+      <div
+        data-testid="video-error-state"
+        role="alert"
+        style={{
+          maxWidth: '520px',
+          margin: '80px auto',
+          padding: '32px 24px',
+          textAlign: 'center',
+          background: 'var(--bg-secondary, rgba(15, 23, 42, 0.85))',
+          border: '1px solid rgba(239, 68, 68, 0.35)',
+          borderRadius: '12px',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          gap: '14px'
+        }}
+      >
+        <div
+          aria-hidden="true"
+          style={{
+            width: '52px',
+            height: '52px',
+            borderRadius: '50%',
+            background: 'rgba(239, 68, 68, 0.14)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            color: '#f87171',
+            fontSize: '22px'
+          }}
+        >
+          <i className="fa-solid fa-triangle-exclamation" />
+        </div>
+        <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 700, color: 'var(--text-primary, #f8fafc)' }}>
+          {t('watch.lessonUnavailableTitle', 'Unable to Load Lesson')}
+        </h2>
+        <p style={{ margin: 0, fontSize: '14px', color: 'var(--text-secondary, #cbd5e1)', lineHeight: 1.6 }}>
+          {error || t('watch.notFoundError', 'Lesson details are unavailable or could not be found.')}
+        </p>
+        <div style={{ display: 'flex', gap: '12px', marginTop: '6px' }}>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => fetchVideoAndRecommendations(location.state?.video)}
+          >
+            {t('watch.retryBtn', 'Retry')}
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => navigate(-1)}
+          >
+            {t('watch.goBackBtn', 'Go Back')}
+          </button>
+        </div>
+      </div>
+    );
+  }
 
-  const srcUrl = (() => {
-    if (offlineBlobUrl) {
-      return offlineBlobUrl;
-    }
-    const url = video.videoUrl || video.video_url;
-    const REAL_COURSE_VIDEO = getAssetUrl('/uploads/video-1783160868201-113435163.mp4');
-
-    if (!url) {
-      return REAL_COURSE_VIDEO;
-    }
-    if (url.startsWith('/uploads')) {
-      const ext = url.split('.').pop().toLowerCase();
-      if (['mp4', 'webm', 'ogg'].includes(ext)) {
-        return getAssetUrl(url);
-      }
-      return REAL_COURSE_VIDEO;
-    }
-    if (url.startsWith('/videos/')) {
-      return REAL_COURSE_VIDEO;
-    }
-    if (url.includes('commondatastorage.googleapis.com') || url.includes('mov_bbb.mp4')) {
-      return REAL_COURSE_VIDEO;
-    }
-    return getAssetUrl(url);
-  })();
+  const srcUrl = resolveVideoUrl(video, offlineBlobUrl);
 
   return (
     <div className="watch-layout" style={{ padding: '16px 28px 28px 28px', overflowX: 'hidden' }}>
-      <style dangerouslySetInnerHTML={{__html: `
+      <style>{`
         @keyframes spin {
           0% { transform: rotate(0deg); }
           100% { transform: rotate(360deg); }
         }
-      `}} />
+      `}</style>
 
       {/* LEFT COLUMN: PLAYER & METADATA */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
         
         {/* Video Player Component */}
-        <Player
-          playerContainerRef={playerContainerRef}
-          videoRef={videoRef}
-          srcUrl={srcUrl}
-          isPlaying={isPlaying}
-          currentTime={currentTime}
-          duration={duration}
-          volume={volume}
-          isMuted={isMuted}
-          playbackSpeed={playbackSpeed}
-          quality={quality}
-          isQualitySwitching={isQualitySwitching}
-          savedPositionText={savedPositionText}
-          subtitlesEnabled={subtitlesEnabled}
-          subtitleLang={subtitleLang}
-          showCcMenu={showCcMenu}
-          ccMenuRef={ccMenuRef}
-          activeCue={activeCue}
-          availableLanguages={availableLanguages}
-          multilingualData={multilingualData}
-          fetchedVttTranscripts={fetchedVttTranscripts}
-          generateTranscriptForVideo={generateTranscriptForVideo}
-          video={video}
-          handlePlayPause={handlePlayPause}
-          handlePlay={handlePlay}
-          handlePause={handlePause}
-          handleVideoEnded={handleVideoEnded}
-          handleTimeUpdate={handleTimeUpdate}
-          handleSeeked={handleSeeked}
-          handleSeek={handleSeek}
-          handleVolumeChange={handleVolumeChange}
-          handleMuteToggle={handleMuteToggle}
-          handleSpeedChange={handleSpeedChange}
-          handleQualityChange={handleQualityChange}
-          handleFullscreen={handleFullscreen}
-          handleTimelineDragStart={handleTimelineDragStart}
-          handleTimelineDragEnd={handleTimelineDragEnd}
-          handleResume={handleResume}
-          setSavedPositionText={setSavedPositionText}
-          setSubtitlesEnabled={setSubtitlesEnabled}
-          setShowCcMenu={setShowCcMenu}
-          setSubtitleLang={setSubtitleLang}
-          setActiveCue={setActiveCue}
-          formatTime={formatTime}
-          activeStudyRoom={activeStudyRoom}
-          setShowStudyRoomDrawer={setShowStudyRoomDrawer}
-          studyRoomMembers={studyRoomMembers}
-          studySyncBanner={studySyncBanner}
-          userEmail={userEmail}
-        />
+        {srcUrl ? (
+          <Player
+            playerContainerRef={playerContainerRef}
+            videoRef={videoRef}
+            srcUrl={srcUrl}
+            isPlaying={isPlaying}
+            currentTime={currentTime}
+            duration={duration}
+            volume={volume}
+            isMuted={isMuted}
+            playbackSpeed={playbackSpeed}
+            quality={quality}
+            isQualitySwitching={isQualitySwitching}
+            savedPositionText={savedPositionText}
+            subtitlesEnabled={subtitlesEnabled}
+            subtitleLang={subtitleLang}
+            showCcMenu={showCcMenu}
+            ccMenuRef={ccMenuRef}
+            activeCue={activeCue}
+            availableLanguages={availableLanguages}
+            multilingualData={multilingualData}
+            fetchedVttTranscripts={fetchedVttTranscripts}
+            video={video}
+            handlePlayPause={handlePlayPause}
+            handlePlay={handlePlay}
+            handlePause={handlePause}
+            handleVideoEnded={handleVideoEnded}
+            handleTimeUpdate={handleTimeUpdate}
+            handleSeeked={handleSeeked}
+            handleSeek={handleSeek}
+            handleVolumeChange={handleVolumeChange}
+            handleMuteToggle={handleMuteToggle}
+            handleSpeedChange={handleSpeedChange}
+            handleQualityChange={handleQualityChange}
+            handleFullscreen={handleFullscreen}
+            handleTimelineDragStart={handleTimelineDragStart}
+            handleTimelineDragEnd={handleTimelineDragEnd}
+            handleResume={handleResume}
+            setSavedPositionText={setSavedPositionText}
+            setSubtitlesEnabled={setSubtitlesEnabled}
+            setShowCcMenu={setShowCcMenu}
+            setSubtitleLang={setSubtitleLang}
+            setActiveCue={setActiveCue}
+            formatTime={formatTime}
+            activeStudyRoom={activeStudyRoom}
+            setShowStudyRoomDrawer={setShowStudyRoomDrawer}
+            studyRoomMembers={studyRoomMembers}
+            studySyncBanner={studySyncBanner}
+            userEmail={userEmail}
+            onRetryMedia={() => fetchVideoAndRecommendations(location.state?.video)}
+          />
+        ) : (
+          <MediaUnavailable
+            title={video?.title}
+            onRetry={() => fetchVideoAndRecommendations(location.state?.video)}
+          />
+        )}
 
         {/* Widescreen YouTube Details Container */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }} className="animate-fade-in">
@@ -3171,29 +2825,29 @@ const VideoWatch = () => {
                   {/* Right actions: Language, Auto-Scroll, Copy, Download */}
                   <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
                     {/* Language selector */}
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>Language:</span>
-                      <PremiumSelect
-                        options={availableLanguages}
-                        value={subtitleLang}
-                        onChange={(e) => {
-                          const newLang = e.target.value;
-                          setSubtitleLang(newLang);
-                          if (videoRef.current) {
-                            const cur = videoRef.current.currentTime;
-                            const cues = (multilingualData.transcripts[newLang] || []).length > 0
-                              ? multilingualData.transcripts[newLang]
-                              : (fetchedVttTranscripts[newLang] || generateTranscriptForVideo(video, newLang, duration || 180));
-                            const match = cues.find(c => cur >= c.start && cur < c.end);
-                            setActiveCue(match || null);
-                          }
-                        }}
-                        searchable={false}
-                        size="small"
-                        icon="fa-solid fa-language"
-                        style={{ width: '120px' }}
-                      />
-                    </div>
+                    {availableLanguages.length > 0 && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>Language:</span>
+                        <PremiumSelect
+                          options={availableLanguages}
+                          value={subtitleLang}
+                          onChange={(e) => {
+                            const newLang = e.target.value;
+                            setSubtitleLang(newLang);
+                            if (videoRef.current) {
+                              const cur = videoRef.current.currentTime;
+                              const cues = resolveTranscriptCues(multilingualData, fetchedVttTranscripts, newLang);
+                              const match = cues.find(c => cur >= c.start && cur < c.end);
+                              setActiveCue(match || null);
+                            }
+                          }}
+                          searchable={false}
+                          size="small"
+                          icon="fa-solid fa-language"
+                          style={{ width: '120px' }}
+                        />
+                      </div>
+                    )}
 
                     {/* Auto-scroll toggle */}
                     <label style={{
@@ -3218,6 +2872,7 @@ const VideoWatch = () => {
                     <button
                       type="button"
                       onClick={handleCopyTranscript}
+                      disabled={transcriptCues.length === 0}
                       style={{
                         background: 'var(--bg-tertiary)',
                         border: '1px solid var(--border-color)',
@@ -3229,7 +2884,8 @@ const VideoWatch = () => {
                         display: 'flex',
                         alignItems: 'center',
                         gap: '6px',
-                        cursor: 'pointer',
+                        cursor: transcriptCues.length === 0 ? 'not-allowed' : 'pointer',
+                        opacity: transcriptCues.length === 0 ? 0.5 : 1,
                         transition: 'all 0.2s ease'
                       }}
                       title="Copy full transcript to clipboard"
@@ -3242,6 +2898,7 @@ const VideoWatch = () => {
                     <button
                       type="button"
                       onClick={handleDownloadTranscript}
+                      disabled={transcriptCues.length === 0}
                       style={{
                         background: 'var(--bg-tertiary)',
                         border: '1px solid var(--border-color)',
@@ -3253,7 +2910,8 @@ const VideoWatch = () => {
                         display: 'flex',
                         alignItems: 'center',
                         gap: '6px',
-                        cursor: 'pointer',
+                        cursor: transcriptCues.length === 0 ? 'not-allowed' : 'pointer',
+                        opacity: transcriptCues.length === 0 ? 0.5 : 1,
                         transition: 'all 0.2s ease'
                       }}
                       title="Download transcript as .txt file"
@@ -3277,6 +2935,17 @@ const VideoWatch = () => {
                   }}
                 >
                   {(() => {
+                    if (!transcriptCues || transcriptCues.length === 0) {
+                      return (
+                        <div style={{ textAlign: 'center', padding: '36px', color: 'var(--text-secondary)' }}>
+                          <span style={{ fontSize: '28px', display: 'block', marginBottom: '8px' }}>📝</span>
+                          <span style={{ fontSize: '14px', fontWeight: 600 }}>
+                            {t('watch.noTranscript', 'Transcript is not available for this lesson.')}
+                          </span>
+                        </div>
+                      );
+                    }
+
                     const searchLower = transcriptSearch.trim().toLowerCase();
                     const filtered = transcriptCues.filter(cue => 
                       !searchLower || cue.text.toLowerCase().includes(searchLower) || cue.speaker.toLowerCase().includes(searchLower)
@@ -4255,18 +3924,12 @@ const VideoWatch = () => {
             const currentCourseObj = activeCourse || location.state?.course;
             const courseChapters = getCourseChapters(currentCourseObj);
             const courseLessons = getCourseLessonsList(currentCourseObj);
-            const courseTitle = currentCourseObj.title || currentCourseObj.course_name || 'Course';
             const courseId = currentCourseObj.id || currentCourseObj.course_id || currentCourseObj.courseId || 1;
             
             // Calculate completion progress based on ACTUALLY completed lessons
             const completedCount = courseLessons.filter(l => isLessonCompleted(l)).length;
             const percent = courseLessons.length > 0 ? Math.round((completedCount / courseLessons.length) * 100) : 0;
             const displayPercent = Math.min(100, Math.max(0, percent));
-            
-            // SVG Circular Progress Ring math
-            const radius = 16;
-            const circumference = 2 * Math.PI * radius;
-            const strokeDashoffset = circumference - (displayPercent / 100) * circumference;
 
             return (
               <div className="watch-course-playlist-container">
@@ -4658,7 +4321,7 @@ const VideoWatch = () => {
                               )}
 
                               {/* Chapter Quiz Trigger Button under Chapter */}
-                              {(quizObj || currentCourseObj?.quizzes) && (
+                              {Boolean(quizObj) && (
                                 <div 
                                   onClick={() => {
                                     if (!isChapterWatched) {
@@ -4937,6 +4600,7 @@ const VideoWatch = () => {
         handleSubmitQuiz={handleSubmitQuiz}
         handleCloseQuizModal={handleCloseQuizModal}
         handleRetakeQuiz={handleRetakeQuiz}
+        handleRetryQuiz={handleRetryQuiz}
         onViewCertificate={() => setShowCertificateModal(true)}
       />
 

@@ -1,5 +1,11 @@
 import React from 'react';
 
+const getAccentColor = (dialogType) => {
+  if (dialogType === 'danger') return '#ef4444';
+  if (dialogType === 'warning') return '#f59e0b';
+  return '#3b82f6';
+};
+
 /**
  * Reusable accessible Confirmation Dialog for destructive operations (delete, deactivate, etc.)
  */
@@ -17,23 +23,36 @@ export const ConfirmDialog = ({
   if (!isOpen) return null;
 
   const isDanger = type === 'danger';
-  const accentColor = isDanger ? '#ef4444' : (type === 'warning' ? '#f59e0b' : '#3b82f6');
+  const accentColor = getAccentColor(type);
 
   return (
-    <div
-      className="modal-overlay"
-      onClick={(e) => {
-        if (e.target === e.currentTarget && !isLoading && onCancel) {
-          onCancel();
-        }
-      }}
-    >
-      <div
-        role="dialog"
+    <div className="modal-overlay">
+      <button
+        type="button"
+        aria-label="Close dialog"
+        onClick={() => {
+          if (!isLoading && onCancel) {
+            onCancel();
+          }
+        }}
+        style={{
+          position: 'absolute',
+          inset: 0,
+          width: '100%',
+          height: '100%',
+          background: 'transparent',
+          border: 'none',
+          padding: 0,
+          cursor: 'default'
+        }}
+      />
+      <dialog
+        open
         aria-modal="true"
         aria-labelledby="confirm-dialog-title"
         aria-describedby="confirm-dialog-desc"
         className="glass-card animate-fade-in modal-dialog"
+        style={{ position: 'relative', margin: 0 }}
       >
         <div
           className="modal-icon-circle"
@@ -79,7 +98,7 @@ export const ConfirmDialog = ({
             {isLoading ? 'Processing...' : confirmText}
           </button>
         </div>
-      </div>
+      </dialog>
     </div>
   );
 };

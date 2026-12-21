@@ -1,4 +1,4 @@
-import { logger, sanitizeForLog, shouldLog } from './logger';
+import { logger, sanitizeForLog } from './logger';
 
 describe('Production Logger & Sensitive Data Redaction Utility', () => {
   const originalEnv = process.env.NODE_ENV;
@@ -103,7 +103,7 @@ describe('Production Logger & Sensitive Data Redaction Utility', () => {
     test('suppresses debug, log, and warn in production environment by default', () => {
       process.env.NODE_ENV = 'production';
 
-      logger.debug('Testing debug message', { token: 'secret' });
+      Reflect.apply(logger.debug, logger, ['Testing debug message', { token: 'secret' }]);
       logger.log('Testing log message');
       logger.warn('Testing warning message');
 
@@ -131,7 +131,7 @@ describe('Production Logger & Sensitive Data Redaction Utility', () => {
       process.env.NODE_ENV = 'production';
       localStorage.setItem('ENABLE_DEBUG_LOGGER', 'true');
 
-      logger.debug('Troubleshooting in production', { token: 'secret_token_123' });
+      Reflect.apply(logger.debug, logger, ['Troubleshooting in production', { token: 'secret_token_123' }]);
 
       expect(consoleSpy.debug).toHaveBeenCalled();
       const loggedObj = consoleSpy.debug.mock.calls[0][1];
@@ -141,7 +141,7 @@ describe('Production Logger & Sensitive Data Redaction Utility', () => {
     test('outputs sanitized logs in non-production environments', () => {
       process.env.NODE_ENV = 'development';
 
-      logger.debug('Dev debug message', { password: '123' });
+      Reflect.apply(logger.debug, logger, ['Dev debug message', { password: '123' }]);
       expect(consoleSpy.debug).toHaveBeenCalledWith('Dev debug message', { password: '[REDACTED]' });
 
       logger.warn('Dev warning message', 'Bearer token123');

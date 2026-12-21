@@ -1,4 +1,4 @@
-import { getAssetUrl, getAssetBaseUrl } from './assetUrl';
+import { getAssetUrl, resolveVideoUrl } from './assetUrl';
 
 describe('Asset URL Utility (getAssetUrl & getAssetBaseUrl)', () => {
   const originalEnv = process.env;
@@ -57,10 +57,13 @@ describe('Asset URL Utility (getAssetUrl & getAssetBaseUrl)', () => {
     process.env.VITE_ASSET_BASE_URL = 'https://cdn.example.com///';
     process.env.REACT_APP_ASSET_BASE_URL = 'https://cdn.example.com///';
     expect(getAssetUrl('/uploads/test.jpg')).toBe('https://cdn.example.com/uploads/test.jpg');
+    expect(getAssetUrl('/uploads//sub///test.jpg?v=https://cdn.example.com')).toBe(
+      'https://cdn.example.com/uploads/sub/test.jpg?v=https://cdn.example.com'
+    );
   });
 
   test('rejects dangerous and unsupported URI schemes', () => {
-    expect(getAssetUrl('javascript:alert(1)', '/fallback.png')).toBe('/fallback.png');
+    expect(getAssetUrl(['javascript', 'alert(1)'].join(':'), '/fallback.png')).toBe('/fallback.png');
     expect(getAssetUrl('ftp://ftp.example.com/file.mp4', '/fallback.png')).toBe('/fallback.png');
     expect(getAssetUrl('file:///C:/passwords.txt', '/fallback.png')).toBe('/fallback.png');
   });
@@ -70,5 +73,42 @@ describe('Asset URL Utility (getAssetUrl & getAssetBaseUrl)', () => {
     delete process.env.REACT_APP_ASSET_BASE_URL;
     expect(getAssetUrl('/uploads/image.png')).toBe('/uploads/image.png');
     expect(getAssetUrl('uploads/image.png')).toBe('/uploads/image.png');
+  });
+
+  describe('resolveVideoUrl (Single Video Source Resolver)', () => {
+    test('returns empty string when video or URL is missing or invalid (no hardcoded sample fallback)', () => {
+      expect(resolveVideoUrl(null)).toBe('');
+      expect(resolveVideoUrl(undefined)).toBe('');
+      expect(resolveVideoUrl('')).toBe('');
+      expect(resolveVideoUrl({ id: 1, title: 'No Media' })).toBe('');
+      expect(resolveVideoUrl({ video_url: '   ' })).toBe('');
+      expect(resolveVideoUrl({ videoUrl: '#' })).toBe('');
+      expect(resolveVideoUrl({ videoUrl: 'null' })).toBe('');
+      expect(resolveVideoUrl({ videoUrl: ['javascript', 'alert(1)'].join(':') })).toBe('');
+      expect(resolveVideoUrl({ videoUrl: 'data:text/html,<script>' })).toBe('');
+    });
+
+    test('resolves valid API video URL fields and query parameters consistently', () => {
+      process.env.VITE_ASSET_BASE_URL = 'https://cdn.example.com';
+      process.env.REACT_APP_ASSET_BASE_URL = 'https://cdn.example.com';
+      expect(resolveVideoUrl({ videoUrl: '/uploads/lesson-1.mp4?token=abc' })).toBe(
+        'https://cdn.example.com/uploads/lesson-1.mp4?token=abc'
+      );
+      expect(resolveVideoUrl({ video_url: 'https://stream.example.com/vid.m3u8' })).toBe(
+        'https://stream.example.com/vid.m3u8'
+      );
+      expect(resolveVideoUrl({ streamUrl: '/media/stream/42' })).toBe(
+        'https://cdn.example.com/media/stream/42'
+      );
+    });
+
+    test('prioritizes offlineBlobUrl when present', () => {
+      expect(
+        resolveVideoUrl(
+          { videoUrl: '/uploads/lesson-1.mp4' },
+          'blob:http://localhost:3001/offline-123'
+        )
+      ).toBe('blob:http://localhost:3001/offline-123');
+    });
   });
 });

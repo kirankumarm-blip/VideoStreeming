@@ -76,8 +76,10 @@ const isDebugExplicitlyEnabled = () => {
       if (window.localStorage?.getItem('ENABLE_DEBUG_LOGGER') === 'true') {
         return true;
       }
-    } catch (_) {
-      // localStorage may be restricted in some iframe / sandboxed modes
+    } catch (err) {
+      if (!isProductionEnv() && typeof console !== 'undefined' && typeof console.debug === 'function') {
+        console.debug('Debug logger storage check unavailable:', sanitizeForLog(err));
+      }
     }
   }
   return false;

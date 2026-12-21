@@ -4,32 +4,9 @@
  * based on environment configuration (Vite & Webpack/CRA).
  */
 
-export const getAssetBaseUrl = () => {
-  let url = '';
+import { getConfiguredAssetBaseUrl } from './envConfig';
 
-  // 1. Direct Webpack compile-time substitution (CRA DefinePlugin replaces exact identifier)
-  try {
-    url = process.env.REACT_APP_ASSET_BASE_URL || process.env.VITE_ASSET_BASE_URL || '';
-  } catch (e) {}
-
-  // 2. Check Vite environment variable
-  if (!url) {
-    try {
-      // eslint-disable-next-line no-new-func
-      const metaEnv = (new Function("try { return import.meta.env; } catch(e) { return null; }"))();
-      if (metaEnv && (metaEnv.VITE_ASSET_BASE_URL || metaEnv.REACT_APP_ASSET_BASE_URL)) {
-        url = metaEnv.VITE_ASSET_BASE_URL || metaEnv.REACT_APP_ASSET_BASE_URL || '';
-      }
-    } catch (e) {}
-  }
-
-  // 3. Check window runtime override if present
-  if (!url && typeof window !== 'undefined') {
-    url = window.__ASSET_BASE_URL__ || window.REACT_APP_ASSET_BASE_URL || window.VITE_ASSET_BASE_URL || '';
-  }
-
-  return (url || '').trim().replace(/\/+$/, '');
-};
+export const getAssetBaseUrl = () => getConfiguredAssetBaseUrl();
 
 /**
  * Transforms an asset path into a fully qualified environment-based URL.
@@ -67,7 +44,8 @@ export const getAssetUrl = (path, fallbackUrl = '') => {
   }
 
   const baseUrl = getAssetBaseUrl();
-  const cleanPath = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  const normalized = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  const cleanPath = normalized.replace(/^([^?#]+)/, (pathname) => pathname.replace(/\/+/g, '/'));
 
   if (!baseUrl) {
     // If no asset base URL is configured in environment, return relative path

@@ -2,21 +2,20 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../services/api';
 import { useAuth } from '../context/AuthContext';
-import { useLanguage } from '../context/LanguageContext';
 import PaginatedTable from '../components/PaginatedTable';
 import { getAssetUrl } from '../utils/assetUrl';
 import { validatePassword } from '../utils/passwordPolicy';
 import { formatDate } from '../utils/dateFormatter';
 import logger from '../utils/logger';
+import { toast } from '../context/ToastContext';
 
 const Profile = () => {
   const navigate = useNavigate();
-  const { t } = useLanguage();
   const { user: authUser, updateUser } = useAuth();
   const fileInputRef = useRef(null);
 
   const [profile, setProfile] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
 
@@ -40,7 +39,7 @@ const Profile = () => {
   });
 
   // Password change states
-  const [oldPassword, setOldPassword] = useState('');
+  const [, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
 
@@ -151,9 +150,12 @@ const Profile = () => {
     return false;
   };
 
+  const fetchProfileRef = useRef(null);
+  const fetchUserStatsRef = useRef(null);
+
   useEffect(() => {
-    fetchProfile();
-    fetchUserStats();
+    fetchProfileRef.current?.();
+    fetchUserStatsRef.current?.();
   }, []);
 
   // Fetch fresh profile from vdUser with formstep = getProfile when Account modal opens
@@ -241,6 +243,7 @@ const Profile = () => {
       setLoading(false);
     }
   };
+  fetchProfileRef.current = fetchProfile;
 
   const fetchUserStats = async () => {
     try {
@@ -256,9 +259,11 @@ const Profile = () => {
         downloads: quizList.length || 8
       });
     } catch (err) {
-      // Keep defaults
+      logger.error('Failed to fetch user profile stats:', err);
+      toast.warn('Unable to load latest activity stats. Showing default values.');
     }
   };
+  fetchUserStatsRef.current = fetchUserStats;
 
   const handleAvatarSelect = async (e) => {
     const file = e.target.files[0];
@@ -841,8 +846,9 @@ const Profile = () => {
 
       {/* 1. Account Information Modal */}
       {activeModal === 'account' && (
-        <div style={modalBackdropStyle} onClick={(e) => e.target === e.currentTarget && setActiveModal(null)}>
-          <div style={modalCardStyle}>
+        <div style={modalBackdropStyle}>
+          <button type="button" aria-label="Close modal" onClick={() => setActiveModal(null)} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', background: 'transparent', border: 'none', padding: 0, cursor: 'default' }} />
+          <div style={{ ...modalCardStyle, position: 'relative' }}>
             <div style={modalHeaderStyle}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                 <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 700 }}>Account Information</h3>
@@ -914,8 +920,9 @@ const Profile = () => {
 
       {/* 2. Change Password Modal */}
       {activeModal === 'password' && (
-        <div style={modalBackdropStyle} onClick={(e) => e.target === e.currentTarget && setActiveModal(null)}>
-          <div style={modalCardStyle}>
+        <div style={modalBackdropStyle}>
+          <button type="button" aria-label="Close modal" onClick={() => setActiveModal(null)} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', background: 'transparent', border: 'none', padding: 0, cursor: 'default' }} />
+          <div style={{ ...modalCardStyle, position: 'relative' }}>
             <div style={modalHeaderStyle}>
               <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 700 }}>Change Password</h3>
               <button type="button" onClick={() => setActiveModal(null)} style={closeBtnStyle}>✕</button>
@@ -957,8 +964,9 @@ const Profile = () => {
 
       {/* 3. Privacy & Security Modal */}
       {activeModal === 'privacy' && (
-        <div style={modalBackdropStyle} onClick={(e) => e.target === e.currentTarget && setActiveModal(null)}>
-          <div style={{ ...modalCardStyle, maxWidth: '640px' }}>
+        <div style={modalBackdropStyle}>
+          <button type="button" aria-label="Close modal" onClick={() => setActiveModal(null)} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', background: 'transparent', border: 'none', padding: 0, cursor: 'default' }} />
+          <div style={{ ...modalCardStyle, maxWidth: '640px', position: 'relative' }}>
             <div style={modalHeaderStyle}>
               <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 700 }}>Privacy & Active Devices</h3>
               <button type="button" onClick={() => setActiveModal(null)} style={closeBtnStyle}>✕</button>
@@ -1006,8 +1014,9 @@ const Profile = () => {
 
       {/* 4. Notification Preferences Modal */}
       {activeModal === 'notifications' && (
-        <div style={modalBackdropStyle} onClick={(e) => e.target === e.currentTarget && setActiveModal(null)}>
-          <div style={modalCardStyle}>
+        <div style={modalBackdropStyle}>
+          <button type="button" aria-label="Close modal" onClick={() => setActiveModal(null)} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', background: 'transparent', border: 'none', padding: 0, cursor: 'default' }} />
+          <div style={{ ...modalCardStyle, position: 'relative' }}>
             <div style={modalHeaderStyle}>
               <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 700 }}>Notification Preferences</h3>
               <button type="button" onClick={() => setActiveModal(null)} style={closeBtnStyle}>✕</button>
@@ -1050,8 +1059,9 @@ const Profile = () => {
 
       {/* 5. Payment Methods Modal */}
       {activeModal === 'payment' && (
-        <div style={modalBackdropStyle} onClick={(e) => e.target === e.currentTarget && setActiveModal(null)}>
-          <div style={modalCardStyle}>
+        <div style={modalBackdropStyle}>
+          <button type="button" aria-label="Close modal" onClick={() => setActiveModal(null)} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', background: 'transparent', border: 'none', padding: 0, cursor: 'default' }} />
+          <div style={{ ...modalCardStyle, position: 'relative' }}>
             <div style={modalHeaderStyle}>
               <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 700 }}>Payment & Subscription</h3>
               <button type="button" onClick={() => setActiveModal(null)} style={closeBtnStyle}>✕</button>

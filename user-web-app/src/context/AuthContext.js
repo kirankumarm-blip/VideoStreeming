@@ -1,4 +1,9 @@
 import React, { createContext, useContext, useReducer, useMemo, useCallback, useEffect } from 'react';
+import {
+  ROLES,
+  normalizeRole as normalizeSharedRole,
+  isLearnerRole
+} from '@xlurn/shared/roles';
 import { 
   api, 
   getCurrentUser, 
@@ -8,19 +13,18 @@ import {
   setTokens, 
   clearTokens, 
   isValidToken, 
-  isTokenExpired 
+  isTokenExpired,
+  parseExpiryTimestamp
 } from '../services/api';
 import logger from '../utils/logger';
+import { toast } from './ToastContext';
 
 export const AuthContext = createContext(null);
 
 export const normalizeRole = (user) => {
   if (!user) return null;
-  const role = String(user.role || user.role_id || '').toLowerCase();
-  if (role === '1' || role === 'super_admin' || role === 'superadmin') return 'super_admin';
-  if (role === '2' || role === 'author_admin' || role === 'author admin') return 'author_admin';
-  if (role === '4' || role === 'admin') return 'admin';
-  return 'user';
+  const canonical = normalizeSharedRole(user);
+  return canonical === 'unknown' ? ROLES.USER : canonical;
 };
 
 export const normalizePlan = (user) => {
@@ -137,7 +141,9 @@ export const AuthProvider = ({ children }) => {
     try {
       const savedTheme = localStorage.getItem('theme') || 'dark';
       dispatch({ type: 'SET_THEME', payload: savedTheme });
-    } catch (e) {}
+    } catch (error) {
+      logger.warn('Failed to read theme preference from storage:', error);
+    }
   }, []);
 
   // Cross-tab storage synchronization
@@ -176,13 +182,32 @@ export const AuthProvider = ({ children }) => {
         const response = await api.auth.me();
         const raw = Array.isArray(response) ? (response[0] || {}) : (response || {});
         const resData = (raw && typeof raw === 'object' && 'json' in raw) ? raw.json : raw;
+        if (resData?.valid === false) {
+          if (isMounted) {
+            clearTokens();
+            dispatch({ type: 'LOGOUT' });
+          }
+          return;
+        }
+        if (resData?.expiresAt !== undefined && resData?.expiresAt !== null) {
+          const now = Date.now();
+          const serverExpiresAt = parseExpiryTimestamp(resData.expiresAt, { now });
+          if (serverExpiresAt === null || now >= serverExpiresAt) {
+            if (isMounted) {
+              clearTokens();
+              dispatch({ type: 'LOGOUT' });
+            }
+            return;
+          }
+        }
         const verifiedUser = resData?.user || resData?.data || resData;
         if (isMounted && verifiedUser && (verifiedUser.id || verifiedUser.email || verifiedUser.name)) {
           setCurrentUser(verifiedUser);
           dispatch({ type: 'UPDATE_USER', payload: verifiedUser });
         }
       } catch (err) {
-        if (isMounted && err && (err.status === 401 || err.statusCode === 401)) {
+        logger.warn('Learner session verification network error:', err);
+        if (isMounted && err && (err.status === 401 || err.status === 403 || err.statusCode === 401 || err.statusCode === 403)) {
           clearTokens();
           dispatch({ type: 'LOGOUT' });
         }
@@ -203,33 +228,41 @@ export const AuthProvider = ({ children }) => {
     if (tokens.token) {
       try {
         localStorage.setItem('token', tokens.token);
-      } catch (e) {}
+      } catch (error) {
+        logger.error('Failed to persist session token in storage:', error);
+        toast.error('Unable to save session locally. Please check browser storage settings.');
+      }
     }
     if (userData) {
       setCurrentUser(userData);
       try {
         localStorage.setItem('lastUserActivity', Date.now().toString());
-      } catch (e) {}
+      } catch (error) {
+        logger.warn('Failed to persist user activity timestamp:', error);
+      }
       dispatch({ type: 'LOGIN_SUCCESS', payload: { user: userData } });
     }
   }, []);
 
-  const logout = useCallback((logoutType = 1) => {
+  const logout = useCallback(async (logoutType = 1) => {
+    let result = { success: true };
     try {
       if (api && api.auth && typeof api.auth.logout === 'function') {
-        Promise.resolve(api.auth.logout(logoutType)).catch((err) => {
-          logger.warn('Logout API background error:', err);
-        });
+        result = (await api.auth.logout(logoutType)) || { success: true };
       }
     } catch (e) {
-      logger.warn('Logout API error:', e);
+      logger.error('Logout API error:', e);
+      toast.error('Unable to complete server logout. Please check your connection.');
+      result = { success: false };
+    } finally {
+      clearTokens();
+      dispatch({ type: 'LOGOUT' });
+      if (typeof window !== 'undefined') {
+        window.history.replaceState(null, '', window.location.pathname + '#/login');
+        window.location.hash = '/login';
+      }
     }
-    clearTokens();
-    dispatch({ type: 'LOGOUT' });
-    if (typeof window !== 'undefined') {
-      window.history.replaceState(null, '', window.location.pathname + '#/login');
-      window.location.hash = '/login';
-    }
+    return result;
   }, []);
 
   const updateUser = useCallback((partialUser) => {
@@ -267,7 +300,10 @@ export const AuthProvider = ({ children }) => {
     try {
       localStorage.setItem('user_plan', planId);
       if (planName) localStorage.setItem('plan_name', planName);
-    } catch (e) {}
+    } catch (error) {
+      logger.error('Failed to persist subscription plan in storage:', error);
+      toast.error('Unable to save plan selection locally.');
+    }
 
     dispatch({ type: 'UPDATE_PLAN', payload: { planId, planName } });
     return updated;
@@ -276,12 +312,14 @@ export const AuthProvider = ({ children }) => {
   const setTheme = useCallback((mode) => {
     try {
       localStorage.setItem('theme', mode);
-    } catch (e) {}
+    } catch (error) {
+      logger.warn('Failed to persist theme preference in storage:', error);
+    }
     dispatch({ type: 'SET_THEME', payload: mode });
   }, []);
 
   const role = useMemo(() => normalizeRole(state.user), [state.user]);
-  const isLearner = useMemo(() => role === 'user', [role]);
+  const isLearner = useMemo(() => isLearnerRole(state.user), [state.user]);
 
   const value = useMemo(() => ({
     user: state.user,

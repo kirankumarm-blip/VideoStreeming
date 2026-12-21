@@ -1,11 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api, getCurrentUser } from '../services/api';
-import { BarChart, DonutChart, LineChart } from '../components/SVGCharts';
+import { DonutChart, LineChart } from '../components/SVGCharts';
 import { useLanguage } from '../context/LanguageContext';
 import { encryptUrl, decryptUrl } from '../utils/crypto';
 import * as XLSX from 'xlsx';
-import PaginatedTable, { UserAvatar, TableStatusBadge, TableRoleBadge, TableActionButton, getUserStatusConfig, USER_STATUS_CONFIG } from '../components/PaginatedTable';
+import PaginatedTable, { UserAvatar, TableStatusBadge, TableActionButton, getUserStatusConfig } from '../components/PaginatedTable';
 import ThreeDLoader from '../components/ThreeDLoader';
 import PremiumSelect from '../components/PremiumSelect';
 import PremiumDatePicker from '../components/PremiumDatePicker';
@@ -19,12 +19,12 @@ import { formatMetricValue, getMetricNumber } from '../utils/metricFormatter';
 import logger from '../utils/logger';
 import { toast } from '../context/ToastContext';
 
-export { getUserStatusConfig, USER_STATUS_CONFIG };
+export { getUserStatusConfig, USER_STATUS_CONFIG } from '../components/PaginatedTable';
 
 const getFormattedSeconds = (sec) => {
   if (sec === undefined || sec === null) return '';
-  const s = parseFloat(sec);
-  if (isNaN(s)) return sec;
+  const s = Number.parseFloat(sec);
+  if (Number.isNaN(s)) return sec;
   if (s >= 3600) return `${(s / 3600).toFixed(1)} hrs`;
   if (s >= 60) return `${Math.round(s / 60)} min`;
   return `${Math.round(s)} sec`;
@@ -122,14 +122,9 @@ const formatResourceSize = (bytes) => {
 
 export const resolveMediaUrl = (rawUrl) => {
   if (!rawUrl || typeof rawUrl !== 'string') return '';
-  let url = decryptUrl(rawUrl).trim();
+  const url = decryptUrl(rawUrl).trim();
   if (!url) return '';
-  // Normalize consecutive slashes in URL path (preserve http:// or https://)
-  url = url.replace(/([^:])\/\/+/g, '$1/');
-  if (url.startsWith('/uploads')) {
-    return getAssetUrl(url);
-  }
-  return url;
+  return getAssetUrl(url);
 };
 
 export const resolveThumbnailUrl = (item) => {
@@ -316,9 +311,14 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
 
   const [isMobile, setIsMobile] = useState(window.innerWidth <= 992);
 
+  const currentUserId = currentUser?.id;
+  const currentUserRole = currentUser?.role;
+  const currentUserRoleId = currentUser?.role_id;
+  const hasCurrentUser = Boolean(currentUser);
+
   useEffect(() => {
-    if (currentUser) {
-      const userRole = String(currentUser.role || currentUser.role_id || '').toLowerCase();
+    if (hasCurrentUser) {
+      const userRole = String(currentUserRole || currentUserRoleId || '').toLowerCase();
       if (userRole === 'user' || userRole === 'student' || userRole === 'end_user') {
         toast.error('Access Denied: End users cannot log into the Admin Portal.');
         showError('Access Denied: End users cannot log into the Admin Portal.', () => {
@@ -335,7 +335,7 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
         }, 2500);
       }
     }
-  }, [currentUser?.id, currentUser?.role]);
+  }, [hasCurrentUser, currentUserId, currentUserRole, currentUserRoleId]);
 
   useEffect(() => {
     const handleResize = () => {
@@ -347,7 +347,7 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
 
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [uploadedVideoId, setUploadedVideoId] = useState(null);
+  const [, setUploadedVideoId] = useState(null);
   const isFetchingDashboardRef = useRef(false);
   const lastFetchedDashboardRef = useRef(null);
   const [loadingCourses, setLoadingCourses] = useState(false);
@@ -612,7 +612,7 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
     { id: '2', name: 'True or False' },
     { id: '3', name: 'Fill in the Blank' }
   ]);
-  const [loadingQuizTypes, setLoadingQuizTypes] = useState(false);
+  const [loadingQuizTypes] = useState(false);
 
   const getAssignedAdminName = (item) => {
     if (!item || typeof item !== 'object') return '';
@@ -675,7 +675,10 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
         if (parsed && typeof parsed === 'object') {
           itemObj = { ...itemObj, ...parsed };
         }
-      } catch (e) {}
+      } catch (error) {
+        logger.error('Failed to parse item JSON payload for assign modal:', error);
+        toast.error('Some item metadata could not be loaded.');
+      }
     }
 
     const videoId = String(itemObj?.id || itemObj?.video_id || itemObj?.videoId || itemObj?.id_video || itemObj?._id || itemObj?.course_id || itemObj?.courseId || '');
@@ -929,9 +932,9 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
   const isFetchingVideosRef = useRef(false);
   const [loadingSubCategories, setLoadingSubCategories] = useState(false);
   const [plans, setPlans] = useState([]);
-  const [loadingPlans, setLoadingPlans] = useState(false);
+  const [loadingPlans] = useState(false);
   const [languages, setLanguages] = useState([]);
-  const [loadingLanguages, setLoadingLanguages] = useState(false);
+  const [loadingLanguages] = useState(false);
   const [adminsList, setAdminsList] = useState([]);
   const [loadingAdminsList, setLoadingAdminsList] = useState(false);
   const isFetchingAdminsListRef = useRef(false);
@@ -972,13 +975,13 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
   }, [videoFile]);
 
   const [uploadProgress, setUploadProgress] = useState('');
-  const [uploadSuccess, setUploadSuccess] = useState('');
+  const [, setUploadSuccess] = useState('');
 
   const [myVideos, setMyVideos] = useState([]);
 
   const [courses, setCourses] = useState([]);
   const [courseDrafts, setCourseDrafts] = useState([]);
-  const [loadingCourseDrafts, setLoadingCourseDrafts] = useState(false);
+  const [, setLoadingCourseDrafts] = useState(false);
   const isFetchingCourseDraftsRef = useRef(false);
   const lastFetchedCourseDraftRef = useRef(null);
   const courseTranscriptsRef = useRef({});
@@ -1026,7 +1029,10 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
         if (parsed && typeof parsed === 'object') {
           courseObj = { ...course, ...parsed };
         }
-      } catch (e) {}
+      } catch (error) {
+        logger.error('Failed to parse course JSON payload for editing:', error);
+        toast.error('Some course details could not be loaded.');
+      }
     }
 
     const rawCourseSourceCheck = String(
@@ -1369,7 +1375,10 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
         if (parsed && typeof parsed === 'object') {
           videoObj = { ...video, ...parsed };
         }
-      } catch (e) {}
+      } catch (error) {
+        logger.error('Failed to parse video JSON payload for editing:', error);
+        toast.error('Some video details could not be loaded.');
+      }
     }
 
     const rawVideoSourceCheck = String(
@@ -1542,64 +1551,71 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
     });
   };
 
-    // Auto-match Category, Subcategory, and Visibility IDs dynamically when editing a course
+  const courseCat = courseForm.category;
+  const courseSubCat = courseForm.subCategory;
+  const courseVis = courseForm.visibility;
+
+  // Auto-match Category, Subcategory, and Visibility IDs dynamically when editing a course
   useEffect(() => {
     if (!editingCourse) return;
 
-    if (categories.length > 0 && courseForm.category) {
+    if (categories.length > 0 && courseCat) {
       const foundCat = categories.find(c => 
-        String(c.id) === String(courseForm.category) || 
-        String(c.name || c.category || c.title || '').trim().toLowerCase() === String(courseForm.category).trim().toLowerCase()
+        String(c.id) === String(courseCat) || 
+        String(c.name || c.category || c.title || '').trim().toLowerCase() === String(courseCat).trim().toLowerCase()
       );
-      if (foundCat && String(courseForm.category) !== String(foundCat.id)) {
+      if (foundCat && String(courseCat) !== String(foundCat.id)) {
         setCourseForm(prev => ({ ...prev, category: String(foundCat.id) }));
       }
     }
 
-    if (subCategories.length > 0 && courseForm.subCategory) {
-      const target = String(courseForm.subCategory).trim().toLowerCase();
+    if (subCategories.length > 0 && courseSubCat) {
+      const target = String(courseSubCat).trim().toLowerCase();
       const foundSub = subCategories.find(s => {
         const sId = String(s.id);
         const sName = String(s.name || s.subcategory || s.subcategory_name || s.title || '').trim().toLowerCase();
         return sId === target || sName === target || (sName && target && (sName.startsWith(target.slice(0, 8)) || target.startsWith(sName.slice(0, 8))));
       });
-      if (foundSub && String(courseForm.subCategory) !== String(foundSub.id)) {
+      if (foundSub && String(courseSubCat) !== String(foundSub.id)) {
         setCourseForm(prev => ({ ...prev, subCategory: String(foundSub.id) }));
       }
     }
 
     if (visibilities.length > 0) {
-      const rawVis = courseForm.visibility;
       const foundVis = visibilities.find(v => 
-        String(v.id) === String(rawVis) || 
-        String(v.name || v.visibility || v.title || '').trim().toLowerCase() === String(rawVis || '').trim().toLowerCase()
+        String(v.id) === String(courseVis) || 
+        String(v.name || v.visibility || v.title || '').trim().toLowerCase() === String(courseVis || '').trim().toLowerCase()
       );
-      if (foundVis && String(courseForm.visibility) !== String(foundVis.id)) {
+      if (foundVis && String(courseVis) !== String(foundVis.id)) {
         setCourseForm(prev => ({ ...prev, visibility: String(foundVis.id) }));
-      } else if (!courseForm.visibility && visibilities.length > 0) {
+      } else if (!courseVis && visibilities.length > 0) {
         setCourseForm(prev => ({ ...prev, visibility: String(visibilities[0].id) }));
       }
     }
-  }, [editingCourse, categories, visibilities, subCategories]);
+  }, [editingCourse, categories, visibilities, subCategories, courseCat, courseSubCat, courseVis]);
+
+  const uploadCat = uploadForm.category;
+  const uploadSubCat = uploadForm.subCategory;
+  const uploadPlanId = uploadForm.planId;
 
   // Auto-match Category and Subcategory dynamically when editing a video
   useEffect(() => {
     if (!editingVideo) return;
 
-    if (categories.length > 0 && uploadForm.category) {
+    if (categories.length > 0 && uploadCat) {
       const foundCat = categories.find(c => 
-        String(c.id) === String(uploadForm.category) || 
-        String(c.name || c.category || c.title || '').trim().toLowerCase() === String(uploadForm.category).trim().toLowerCase()
+        String(c.id) === String(uploadCat) || 
+        String(c.name || c.category || c.title || '').trim().toLowerCase() === String(uploadCat).trim().toLowerCase()
       );
       if (foundCat) {
-        if (String(uploadForm.category) !== String(foundCat.id)) {
+        if (String(uploadCat) !== String(foundCat.id)) {
           setUploadForm(prev => ({ ...prev, category: String(foundCat.id) }));
         }
       }
     }
 
-    if (subCategories.length > 0 && uploadForm.subCategory) {
-      const target = String(uploadForm.subCategory).trim().toLowerCase();
+    if (subCategories.length > 0 && uploadSubCat) {
+      const target = String(uploadSubCat).trim().toLowerCase();
       const foundSub = subCategories.find(s => {
         const sId = String(s.id || s.subcategory_id || s.sub_category_id || '');
         const sName = String(s.name || s.subcategory || s.subcategory_name || s.title || '').trim().toLowerCase();
@@ -1607,50 +1623,46 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
       });
       if (foundSub) {
         const targetId = String(foundSub.id || foundSub.subcategory_id || foundSub.sub_category_id || '');
-        if (targetId && String(uploadForm.subCategory) !== targetId) {
+        if (targetId && String(uploadSubCat) !== targetId) {
           setUploadForm(prev => ({ ...prev, subCategory: targetId }));
         }
       }
     }
 
-    if (plans.length > 0 && uploadForm.planId) {
-      const targetPlan = String(uploadForm.planId).trim().toLowerCase();
+    if (plans.length > 0 && uploadPlanId) {
+      const targetPlan = String(uploadPlanId).trim().toLowerCase();
       const foundPlan = plans.find(p => 
         String(p.id).toLowerCase() === targetPlan || 
         String(p.name || p.plan_name || p.title || '').trim().toLowerCase() === targetPlan
       );
       if (foundPlan) {
         const targetPlanId = String(foundPlan.id || foundPlan.plan_id || foundPlan.name);
-        if (targetPlanId && String(uploadForm.planId) !== targetPlanId) {
+        if (targetPlanId && String(uploadPlanId) !== targetPlanId) {
           setUploadForm(prev => ({ ...prev, planId: targetPlanId }));
         }
       }
     }
-  }, [editingVideo, categories, visibilities, subCategories, plans]);
-  const [courseThumbnail, setCourseThumbnail] = useState(null);
-  const [courseBanner, setCourseBanner] = useState(null);
+  }, [editingVideo, categories, visibilities, subCategories, plans, uploadCat, uploadSubCat, uploadPlanId]);
   const [chapters, setChapters] = useState([]);
 
   // New State variables for dynamic sections
-  const [userAnalytics, setUserAnalytics] = useState(null);
-  const [contentAnalytics, setContentAnalytics] = useState(null);
-  const [revenueAnalytics, setRevenueAnalytics] = useState(null);
-  const [engagementAnalytics, setEngagementAnalytics] = useState(null);
-  const [streamingAnalytics, setStreamingAnalytics] = useState(null);
+  const [userAnalytics] = useState(null);
+  const [contentAnalytics] = useState(null);
+  const [engagementAnalytics] = useState(null);
+  const [streamingAnalytics] = useState(null);
   
-  const [liveStreams, setLiveStreams] = useState([]);
+  const [liveStreams] = useState([]);
   const [serverMonitoring, setServerMonitoring] = useState(null);
-  const [securityMonitoring, setSecurityMonitoring] = useState(null);
-  const [systemAlerts, setSystemAlerts] = useState([]);
+  const [, setSecurityMonitoring] = useState(null);
+  const [, setSystemAlerts] = useState([]);
   const [settings, setSettings] = useState({});
-  const [transactions, setTransactions] = useState([]);
 
 
 
   // Admin Reports state
   const [adminReportType, setAdminReportType] = useState('course_analytics');
   const [adminReportData, setAdminReportData] = useState([]);
-  const [adminReportLoading, setAdminReportLoading] = useState(false);
+  const [, setAdminReportLoading] = useState(false);
 
   const fetchAdminReport = async (reportType = adminReportType) => {
     setAdminReportLoading(true);
@@ -1733,8 +1745,8 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
         if (format === 'pdf') {
           const printWindow = window.open('', '_blank');
           if (printWindow) {
-            const reportTitle = adminReportType.replace(/_/g, ' ').toUpperCase();
-            const tableHeadersHTML = Object.keys(exportList[0] || {}).map(h => `<th style="border:1px solid #ddd;padding:8px;background:#f2f2f2;text-align:left;">${h.replace(/_/g, ' ').toUpperCase()}</th>`).join('');
+            const reportTitle = adminReportType.replaceAll('_', ' ').toUpperCase();
+            const tableHeadersHTML = Object.keys(exportList[0] || {}).map(h => `<th style="border:1px solid #ddd;padding:8px;background:#f2f2f2;text-align:left;">${h.replaceAll('_', ' ').toUpperCase()}</th>`).join('');
             const tableRowsHTML = exportList.map(row => 
               `<tr>${Object.values(row).map(val => `<td style="border:1px solid #ddd;padding:8px;">${String(val ?? '')}</td>`).join('')}</tr>`
             ).join('');
@@ -1772,7 +1784,7 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
 
         const headers = Object.keys(exportList[0] || {}).join(',');
         const rows = exportList.map(row => 
-          Object.values(row).map(val => `"${String(val ?? '').replace(/"/g, '""')}"`).join(',')
+          Object.values(row).map(val => `"${String(val ?? '').replaceAll('"', '""')}"`).join(',')
         ).join('\n');
 
         const isExcel = format === 'excel';
@@ -1800,85 +1812,92 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
     }
   };
 
+  const adminEffectsRef = useRef({});
+
   useEffect(() => {
     if (activeTabOverride && activeTabOverride !== activeTab) {
       setActiveTab(activeTabOverride);
     }
-  }, [activeTabOverride]);
+  }, [activeTabOverride, activeTab]);
 
   useEffect(() => {
     if (activeTab === 'overview' && !justContent) {
-      fetchDashboardData('overview');
+      adminEffectsRef.current.fetchDashboardData?.('overview');
     } else {
       setLoading(false);
     }
     if (activeTab === 'users_all' || activeTab.startsWith('users_')) {
       setUsers([]);
-      fetchUsers();
+      adminEffectsRef.current.fetchUsers?.();
     }
     if (activeTab === 'video_upload') {
       if (!editingVideo) {
-        resetVideoFormToDefault();
-        fetchDropdownDataWithClient(null);
+        adminEffectsRef.current.resetVideoFormToDefault?.();
+        adminEffectsRef.current.fetchDropdownDataWithClient?.(null);
       }
     }
     if (activeTab === 'course_upload') {
       if (isNavigatingFromDraftRef.current) {
         isNavigatingFromDraftRef.current = false;
       } else if (!editingCourse) {
-        resetCourseFormToDefault();
-        fetchDropdownDataWithClient(null, 'course');
+        adminEffectsRef.current.resetCourseFormToDefault?.();
+        adminEffectsRef.current.fetchDropdownDataWithClient?.(null, 'course');
       }
     }
     if (activeTab === 'categories') {
-      fetchCategories();
+      adminEffectsRef.current.fetchCategories?.();
     }
     if (activeTab === 'sub_categories' || activeTab === 'sub_category') {
-      fetchAllSubCategories();
+      adminEffectsRef.current.fetchAllSubCategories?.();
     }
     if (activeTab === 'author_admin') {
-      fetchAuthorAdmins();
+      adminEffectsRef.current.fetchAuthorAdmins?.();
     }
     if (activeTab === 'video_all' || activeTabOverride === 'video_all' || activeTabOverride === 'content_videos') {
-      fetchVideos(selectedAdminId);
+      adminEffectsRef.current.fetchVideos?.(selectedAdminId);
     }
     if (activeTab === 'course_all') {
-      fetchCourses(selectedAdminId);
+      adminEffectsRef.current.fetchCourses?.(selectedAdminId);
     }
     if (activeTab === 'course_draft') {
-      fetchCourseDrafts(selectedAdminId);
+      adminEffectsRef.current.fetchCourseDrafts?.(selectedAdminId);
     }
     if (activeTab === 'analytics' || activeTab.startsWith('analytics_')) {
-      fetchDashboardData('analytics');
+      adminEffectsRef.current.fetchDashboardData?.('analytics');
     }
     if (activeTab === 'realtime' || activeTab.startsWith('mon_')) {
-      fetchMonitoringData();
+      adminEffectsRef.current.fetchMonitoringData?.();
     }
     if (activeTab.startsWith('set_')) {
-      fetchSettingsData();
+      adminEffectsRef.current.fetchSettingsData?.();
     }
     if (activeTab === 'rep_export') {
-      fetchAdminReport(adminReportType);
+      adminEffectsRef.current.fetchAdminReport?.(adminReportType);
     }
-  }, [activeTab, selectedAdminId, adminReportType]);
+  }, [activeTab, activeTabOverride, justContent, editingVideo, editingCourse, selectedAdminId, adminReportType]);
 
   useEffect(() => {
     if (activeTab === 'video_upload' && String(uploadForm.visibility || '').toLowerCase() === 'private') {
       if (adminsList.length === 0) {
-        fetchAdminsList();
+        adminEffectsRef.current.fetchAdminsList?.();
       }
     }
   }, [uploadForm.visibility, activeTab, adminsList.length]);
 
+  const authorAdminStateId = authorAdminForm.state_id;
+  const authorAdminState = authorAdminForm.state;
+  const gendersCount = genders.length;
+  const statesCount = statesList.length;
+
   useEffect(() => {
     if (showUserModal || showAuthorAdminModal) {
-      if (genders.length === 0) fetchGenders();
-      if (statesList.length === 0) fetchStates();
+      if (gendersCount === 0) adminEffectsRef.current.fetchGenders?.();
+      if (statesCount === 0) adminEffectsRef.current.fetchStates?.();
     }
-    if (showAuthorAdminModal && (authorAdminForm.state_id || authorAdminForm.state)) {
-      fetchCities(authorAdminForm.state_id || authorAdminForm.state);
+    if (showAuthorAdminModal && (authorAdminStateId || authorAdminState)) {
+      adminEffectsRef.current.fetchCities?.(authorAdminStateId || authorAdminState);
     }
-  }, [showUserModal, showAuthorAdminModal]);
+  }, [showUserModal, showAuthorAdminModal, gendersCount, statesCount, authorAdminStateId, authorAdminState]);
 
   const fetchStates = async () => {
     if (statesList.length > 0) return statesList;
@@ -2204,8 +2223,6 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
     }
   };
 
-  const fetchAnalyticsData = async () => {};
-
   const fetchMonitoringData = async () => {
     try {
       const s = await api.monitoring.getServer();
@@ -2228,15 +2245,6 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
     }
   };
 
-  const fetchTransactions = async () => {
-    try {
-      const txs = await api.payments.getTransactions();
-      setTransactions(txs);
-    } catch (e) {
-      console.error(e);
-    }
-  };
-
   const fetchDashboardData = async (formStep = 'overview') => {
     const key = `${formStep}`;
     if (isFetchingDashboardRef.current) return;
@@ -2253,7 +2261,7 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
       setStats(data);
     } catch (err) {
       if (err.status === 403 || err.statusCode === 403 || err.isForbidden || err.response?.status === 403) {
-        navigate('/unauthorized', { replace: true, state: { attemptedRoles: ['admin', 'author_admin'] } });
+        navigate('/unauthorized', { replace: true });
         return;
       }
       setError('Failed to load admin dashboard data');
@@ -2566,107 +2574,6 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
 
     authorAdminsPromiseRef.current = promise;
     return promise;
-  };
-
-  const fetchQuizTypesList = async () => {
-    setLoadingQuizTypes(true);
-    try {
-      let res = await api.vdcategories.getQuizTypes();
-      logger.debug('Fetched quiz types response from getQuizTypes:', res);
-      let list = [];
-      if (Array.isArray(res)) {
-        list = res.flat ? res.flat(Infinity) : res.reduce((acc, val) => acc.concat(Array.isArray(val) ? val : [val]), []);
-      } else if (res && typeof res === 'object') {
-        if (Array.isArray(res.quiz_types)) list = res.quiz_types;
-        else if (Array.isArray(res.data)) list = res.data;
-        else if (Array.isArray(res.types)) list = res.types;
-        else if (Array.isArray(res.categories)) list = res.categories;
-        else if (res.json) {
-          try {
-            const parsed = typeof res.json === 'string' ? JSON.parse(res.json) : res.json;
-            if (Array.isArray(parsed)) list = parsed;
-            else if (parsed && typeof parsed === 'object') {
-              list = parsed.data || parsed.quiz_types || parsed.types || [];
-            }
-          } catch(e) {}
-        }
-      }
-
-      const formatted = list.map(item => {
-        if (typeof item === 'string') return { id: item, name: item };
-        const idVal = String(item.id || item.type_id || item.typeId || item.value || item.name || '').trim();
-        const nameVal = String(item.name || item.type_name || item.typeName || item.label || item.title || idVal).trim();
-        return { id: idVal, name: nameVal };
-      }).filter(item => item.id && item.name);
-
-      if (formatted.length > 0) {
-        logger.debug('Mapped quizTypesList from API:', formatted);
-        setQuizTypesList(formatted);
-      } else {
-        setQuizTypesList([
-          { id: '1', name: 'Multiple Choice(MCQ)' },
-          { id: '2', name: 'True or False' },
-          { id: '3', name: 'Fill in the Blank' }
-        ]);
-      }
-    } catch (err) {
-      logger.warn('Error fetching quiz types list from API, using fallback:', err);
-      setQuizTypesList([
-        { id: '1', name: 'Multiple Choice(MCQ)' },
-        { id: '2', name: 'True or False' },
-        { id: '3', name: 'Fill in the Blank' }
-      ]);
-    } finally {
-      setLoadingQuizTypes(false);
-    }
-  };
-
-  const fetchVisibilities = async () => {
-    try {
-      const data = await api.videos.listVisibilities();
-      setVisibilities(data);
-      if (data.length > 0) {
-        setUploadForm(prev => (prev.visibility ? prev : { ...prev, visibility: data[0].id }));
-      }
-    } catch (e) {
-      console.error(e);
-    }
-  };
-
-  const fetchPlans = async () => {
-    setLoadingPlans(true);
-    try {
-      const res = await api.videos.getPlans();
-      const plansList = Array.isArray(res) ? res : (res && Array.isArray(res.data) ? res.data : []);
-      setPlans(plansList);
-      if (plansList.length > 0) {
-        setUploadForm(prev => ({ ...prev, planId: plansList[0].id || plansList[0].plan_id || '' }));
-      }
-    } catch (e) {
-      console.error('Failed to fetch plans:', e);
-      setPlans([]);
-    } finally {
-      setLoadingPlans(false);
-    }
-  };
-
-  const fetchLanguages = async () => {
-    setLoadingLanguages(true);
-    try {
-      const res = await api.videos.getLanguages();
-      const langList = Array.isArray(res) ? res : (res && Array.isArray(res.data) ? res.data : []);
-      setLanguages(langList);
-      if (langList.length > 0) {
-        const firstLangId = langList[0].id || langList[0].language_id || '';
-        setUploadForm(prev => ({ ...prev, languageId: firstLangId }));
-        setCourseForm(prev => ({ ...prev, languageId: firstLangId }));
-      }
-    } catch (e) {
-      console.error('Failed to fetch languages:', e);
-      setLanguages([]);
-    } finally {
-      setLoadingLanguages(false);
-    }
   };
 
   const fetchAdminsList = async (force = false) => {
@@ -3088,19 +2995,6 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
     }
   };
 
-  const fetchLevels = async () => {
-    try {
-      const data = await api.videos.getLevels();
-      const levelsList = Array.isArray(data) ? data : [];
-      setLevels(levelsList);
-      if (levelsList.length > 0) {
-        setCourseForm(prev => ({ ...prev, level: levelsList[0].id || levelsList[0].level }));
-      }
-    } catch (e) {
-      console.error(e);
-    }
-  };
-
   const fetchAssignedVideos = async (adminId = selectedAdminId) => {
     try {
       const data = await api.videos.getAssignedVideos({ adminId });
@@ -3282,14 +3176,16 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
             if (parsed && typeof parsed === 'object') {
               obj = { ...item, ...parsed };
             }
-          } catch (e) {}
+          } catch (error) {
+            logger.error('Failed to parse course draft JSON payload:', error);
+          }
         }
         return obj;
       });
       const validDrafts = mappedDrafts.filter(c => c && typeof c === 'object' && Object.keys(c).length > 0 && (c.id || c.title || c.course_title || c.name));
       setCourseDrafts(validDrafts);
     } catch (e) {
-      console.error('Failed to fetch course drafts:', e);
+      logger.error('Failed to fetch course drafts:', e);
       setCourseDrafts([]);
     } finally {
       isFetchingCourseDraftsRef.current = false;
@@ -3307,7 +3203,10 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
         if (parsed && typeof parsed === 'object') {
           draftObj = { ...draft, ...parsed };
         }
-      } catch (e) {}
+      } catch (error) {
+        logger.error('Failed to parse selected draft JSON payload:', error);
+        toast.error('Unable to load some draft details.');
+      }
     }
 
     isNavigatingFromDraftRef.current = true;
@@ -4019,7 +3918,9 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
     if (await verifyFileContent(file)) return;
     try {
       setCourseThumbnailPreview(URL.createObjectURL(file));
-    } catch (e) {}
+    } catch (error) {
+      logger.warn('Failed to create thumbnail preview URL:', error);
+    }
     setThumbnailUploading(true);
     try {
       const CHUNK_SIZE = 5 * 1024 * 1024;
@@ -4058,7 +3959,9 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
     if (await verifyFileContent(file)) return;
     try {
       setCourseBannerPreview(URL.createObjectURL(file));
-    } catch (e) {}
+    } catch (error) {
+      logger.warn('Failed to create banner preview URL:', error);
+    }
     setBannerUploading(true);
     try {
       const CHUNK_SIZE = 5 * 1024 * 1024;
@@ -4115,7 +4018,11 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
         let timeoutId = setTimeout(() => {
           if (!resolved) {
             resolved = true;
-            try { URL.revokeObjectURL(objectUrl); } catch (e) {}
+            try {
+              URL.revokeObjectURL(objectUrl);
+            } catch (error) {
+              logger.warn('Failed to revoke timed-out video object URL:', error);
+            }
             resolve(0);
           }
         }, 6000);
@@ -4126,7 +4033,11 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
           if (dur && !isNaN(dur) && isFinite(dur) && dur > 0) {
             resolved = true;
             clearTimeout(timeoutId);
-            try { URL.revokeObjectURL(objectUrl); } catch (e) {}
+            try {
+              URL.revokeObjectURL(objectUrl);
+            } catch (error) {
+              logger.warn('Failed to revoke video object URL after reading duration:', error);
+            }
             resolve(Math.round(dur));
           }
         };
@@ -4139,7 +4050,11 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
           if (!resolved) {
             resolved = true;
             clearTimeout(timeoutId);
-            try { URL.revokeObjectURL(objectUrl); } catch (e) {}
+            try {
+              URL.revokeObjectURL(objectUrl);
+            } catch (error) {
+              logger.warn('Failed to revoke video object URL after error:', error);
+            }
             resolve(0);
           }
         };
@@ -4313,7 +4228,9 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
     if (await verifyFileContent(file)) return;
     try {
       updateVideoProp(chapterId, videoId, 'thumbnailPreview', URL.createObjectURL(file));
-    } catch (e) {}
+    } catch (error) {
+      logger.warn('Failed to create chapter thumbnail preview URL:', error);
+    }
     updateVideoProp(chapterId, videoId, 'thumbStatus', 'uploading');
     updateVideoProp(chapterId, videoId, 'thumbName', file.name);
     
@@ -5554,7 +5471,7 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
 
               // Requirement 1: Phone number 10 digits
               if (col.key === 'phone') {
-                const phoneClean = cellStr.replace(/[\s\-\(\)\+]/g, '');
+                const phoneClean = cellStr.replace(/[\s\-()+]/g, '');
                 if (!/^\d{10}$/.test(phoneClean)) {
                   dataErrors.push(`Row ${excelRowNumber}: Phone Number must be exactly 10 digits (Found: '${cellStr}').`);
                 }
@@ -5577,20 +5494,20 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
                     const y = dateObj.y;
                     formattedDob = `${d}/${m}/${y}`;
                   }
-                } else if (/^\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}$/.test(cellStr)) {
-                  const parts = cellStr.split(/[\/\-]/);
+                } else if (/^\d{4}[/-]\d{1,2}[/-]\d{1,2}$/.test(cellStr)) {
+                  const parts = cellStr.split(/[/-]/);
                   const y = parts[0];
                   const m = String(parts[1]).padStart(2, '0');
                   const d = String(parts[2]).padStart(2, '0');
                   formattedDob = `${d}/${m}/${y}`;
-                } else if (/^\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4}$/.test(cellStr)) {
-                  const parts = cellStr.split(/[\/\-]/);
+                } else if (/^\d{1,2}[/-]\d{1,2}[/-]\d{4}$/.test(cellStr)) {
+                  const parts = cellStr.split(/[/-]/);
                   const d = String(parts[0]).padStart(2, '0');
                   const m = String(parts[1]).padStart(2, '0');
                   const y = parts[2];
                   formattedDob = `${d}/${m}/${y}`;
-                } else if (/^\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2}$/.test(cellStr)) {
-                  const parts = cellStr.split(/[\/\-]/);
+                } else if (/^\d{1,2}[/-]\d{1,2}[/-]\d{2}$/.test(cellStr)) {
+                  const parts = cellStr.split(/[/-]/);
                   const d = String(parts[0]).padStart(2, '0');
                   const m = String(parts[1]).padStart(2, '0');
                   let yy = parseInt(parts[2], 10);
@@ -6064,7 +5981,9 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
         try {
           const d = await getVideoDuration(file);
           if (d > 0) fileDuration = d;
-        } catch (e) {}
+        } catch (error) {
+          logger.warn('Failed to determine uploaded video duration, using fallback:', error);
+        }
       }
       
       setUploadProgress(`Initiating chunked upload for ${fileRoleLabel}...`);
@@ -6505,7 +6424,28 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
     if (activeTab === 'author_admin') return t('admin.menu.author_admin', 'Author Management');
     if (activeTab === 'users_all') return t('admin.menu.users_all', 'Users');
     if (activeTab === 'rep_export') return t('admin.menu.reports', 'Reports');
-    return t('admin.menu.' + activeTab, activeTab.replace(/_/g, ' '));
+    return t('admin.menu.' + activeTab, activeTab.replaceAll('_', ' '));
+  };
+
+  adminEffectsRef.current = {
+    fetchDashboardData,
+    fetchUsers,
+    resetVideoFormToDefault,
+    fetchDropdownDataWithClient,
+    resetCourseFormToDefault,
+    fetchCategories,
+    fetchAllSubCategories,
+    fetchAuthorAdmins,
+    fetchVideos,
+    fetchCourses,
+    fetchCourseDrafts,
+    fetchMonitoringData,
+    fetchSettingsData,
+    fetchAdminReport,
+    fetchAdminsList,
+    fetchGenders,
+    fetchStates,
+    fetchCities
   };
 
   return (
@@ -6653,7 +6593,7 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
               >
                 <span style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                   <i className={section.iconClass || 'fa-solid fa-circle'} style={{ fontSize: '15px', color: section.iconColor || 'var(--accent-primary)', width: '18px', textAlign: 'center' }}></i>
-                  <span>{t('admin.menu.' + section.title.toLowerCase().replace(/ & /g, '_and_').replace(/\s+/g, '_'), section.title)}</span>
+                  <span>{t('admin.menu.' + section.title.toLowerCase().replaceAll(' & ', '_and_').replace(/\s+/g, '_'), section.title)}</span>
                 </span>
                 {!isDashboard && !isReports && !isAuthorAdmin && (
                   <i className={`fa-solid ${expandedSections[section.title] ? 'fa-chevron-down' : 'fa-chevron-right'}`} style={{ fontSize: '11px', opacity: 0.7 }}></i>
@@ -7215,7 +7155,7 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
                               {statusConfig.label}
                             </span>
                           </td>
-                          <td onClick={(e) => e.stopPropagation()}>
+                          <td role="presentation" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
                             <div className="flex-align-center gap-sm">
                               <button 
                                 onClick={() => handleEditClick(user)}
@@ -7225,7 +7165,7 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
                                 Edit
                               </button>
                               <button 
-                                onClick={() => handleToggleUserStatus(user, isUserActive ? false : true)}
+                                onClick={() => handleToggleUserStatus(user, !isUserActive)}
                                 className={isUserActive ? "btn-action-icon btn-action-danger" : "btn-action-icon btn-action-success"}
                               >
                                 {isUserActive ? 'Disable' : 'Enable'}
@@ -9522,7 +9462,18 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
                         const isVideoSource1 = rawVideoSource === '1';
                         const isRestrictedForUser = !isSuperAdminView && isVideoSource1;
                         return (
-                          <tr key={video.id || index} onClick={() => setReviewVideo(video)} style={{ cursor: 'pointer' }}>
+                          <tr
+                            key={video.id || index}
+                            tabIndex={0}
+                            onClick={() => setReviewVideo(video)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                setReviewVideo(video);
+                              }
+                            }}
+                            style={{ cursor: 'pointer' }}
+                          >
                             <td>
                               <img 
                                 src={thumbUrl} 
@@ -9561,7 +9512,7 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
                             <td style={{ color: 'var(--text-primary)', fontWeight: 500 }}>
                               {uploadedByVal}
                             </td>
-                            <td onClick={(e) => e.stopPropagation()}>
+                            <td role="presentation" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
                               <div style={{ display: 'flex', gap: '8px' }}>
                                 <button 
                                   onClick={() => handleEditVideo(video)}
@@ -10096,7 +10047,7 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
             {activeTab.startsWith('users_') && activeTab !== 'users_logs' && activeTab !== 'users_all' && (
               <div className="animate-fade-in glass-card">
                 <h2 style={{ fontSize: '20px', marginBottom: '24px', textTransform: 'capitalize' }}>
-                  {activeTab.replace(/_/g, ' ')}
+                  {activeTab.replaceAll('_', ' ')}
                 </h2>
                 <div className="table-container">
                   <PaginatedTable
@@ -10128,7 +10079,7 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
                               {statusConfig.label}
                             </span>
                           </td>
-                          <td onClick={(e) => e.stopPropagation()}>
+                          <td role="presentation" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
                             <div style={{ display: 'flex', gap: '8px' }}>
                               {activeTab === 'users_blocked' ? (
                                 <button 
@@ -10154,7 +10105,7 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
                                     Edit
                                   </button>
                                   <button 
-                                    onClick={() => handleToggleUserStatus(u, isUActive ? false : true)}
+                                    onClick={() => handleToggleUserStatus(u, !isUActive)}
                                     className="btn"
                                     style={{ 
                                       padding: '6px 12px', 
@@ -10580,7 +10531,7 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
             {activeTab.startsWith('set_') && (
               <div className="animate-fade-in glass-card" style={{ maxWidth: '540px', margin: '0 auto' }}>
                 <h2 style={{ fontSize: '20px', marginBottom: '24px', textTransform: 'capitalize' }}>
-                  {activeTab.replace('set_', '').replace(/_/g, ' ')} Settings
+                  {activeTab.replace('set_', '').replaceAll('_', ' ')} Settings
                 </h2>
                 <form onSubmit={async (e) => {
                   e.preventDefault();
@@ -10642,10 +10593,10 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
              !activeTab.startsWith('set_') && (
               <div className="glass-card animate-fade-in" style={{ padding: '32px' }}>
                 <h2 style={{ fontSize: '20px', marginBottom: '12px', textTransform: 'capitalize' }}>
-                  {activeTab.replace(/_/g, ' ')} Module
+                  {activeTab.replaceAll('_', ' ')} Module
                 </h2>
                 <p style={{ color: 'var(--text-secondary)', fontSize: '14px', marginBottom: '24px' }}>
-                  This page represents the dedicated portal for **{activeTab.replace(/_/g, ' ').toUpperCase()}**. Full mock details, telemetry records, and management parameters are synchronized with the cloud core.
+                  This page represents the dedicated portal for **{activeTab.replaceAll('_', ' ').toUpperCase()}**. Full mock details, telemetry records, and management parameters are synchronized with the cloud core.
                 </p>
                 
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '24px', marginTop: '24px' }}>

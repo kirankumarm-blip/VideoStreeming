@@ -398,7 +398,7 @@ const UserDashboard = () => {
   const [categoryLoading, setCategoryLoading] = useState(false);
 
   // Detailed Watch History state
-  const [historyList, setHistoryList] = useState([]);
+  const [historyList] = useState([]);
 
   // Playlist state (calling vdUser with formstep getPlayList)
   const [playlistsList, setPlaylistsList] = useState([]);
@@ -453,27 +453,29 @@ const UserDashboard = () => {
     }
   }, [urlCategory]);
 
+  const fetchHandlersRef = useRef({});
+
   useEffect(() => {
-    fetchCategories();
+    fetchHandlersRef.current.fetchCategories?.();
   }, []);
 
   useEffect(() => {
     if (activeView === 'home') {
-      fetchDashboard('Dashboard');
+      fetchHandlersRef.current.fetchDashboard?.('Dashboard');
     } else if (activeView === 'watch_later') {
-      fetchDashboard('getwatchLaterVideos');
+      fetchHandlersRef.current.fetchDashboard?.('getwatchLaterVideos');
     } else if (activeView === 'playlist' || activeView === 'playlists') {
       setSelectedPlaylist(null);
-      fetchPlaylists();
+      fetchHandlersRef.current.fetchPlaylists?.();
     } else if (activeView === 'watch_history' || activeView === 'history') {
-      fetchWatchHistory();
+      fetchHandlersRef.current.fetchWatchHistory?.();
     } else if (activeView === 'categories') {
-      fetchCategories();
+      fetchHandlersRef.current.fetchCategories?.();
     } else if (activeView === 'downloads') {
-      fetchDashboard('download_history');
+      fetchHandlersRef.current.fetchDashboard?.('download_history');
       loadOfflineVideos();
     } else if (activeView === 'explore') {
-      fetchExploreVideos();
+      fetchHandlersRef.current.fetchExploreVideos?.();
     }
   }, [activeView]);
 
@@ -484,7 +486,7 @@ const UserDashboard = () => {
       const catName = typeof selectedCategory === 'object' ? (selectedCategory.name || selectedCategory.title || selectedCategory.category_name || null) : selectedCategory;
       const subId = selectedSubCategory ? (typeof selectedSubCategory === 'object' ? (selectedSubCategory.id || selectedSubCategory.sub_category_id || selectedSubCategory.name) : selectedSubCategory) : null;
       
-      fetchCategoryVideos(catId, subId, catState, catName);
+      fetchHandlersRef.current.fetchCategoryVideos?.(catId, subId, catState, catName);
 
       // Check if subcategories already exist on the selected category object
       const currentCatObj = (typeof selectedCategory === 'object' && selectedCategory.sub_categories && selectedCategory.sub_categories.length > 0)
@@ -997,14 +999,13 @@ const UserDashboard = () => {
       setLoading(false);
     }
   };
-
-  const fetchHistory = async () => {
-    try {
-      const history = await api.videos.getHistory();
-      setHistoryList(history);
-    } catch (e) {
-      console.error("Failed to fetch history", e);
-    }
+  fetchHandlersRef.current = {
+    fetchDashboard,
+    fetchPlaylists,
+    fetchWatchHistory,
+    fetchCategories,
+    fetchExploreVideos,
+    fetchCategoryVideos
   };
 
   const fetchFavorites = async () => {
@@ -1203,17 +1204,19 @@ const UserDashboard = () => {
       const rawQuery = searchQuery.toLowerCase().trim();
       const queryVariants = [rawQuery];
       // Expand common codebase & domain typos and synonyms so searches match seamlessly
-      if (rawQuery.includes('couse')) queryVariants.push(rawQuery.replace(/couse/g, 'course'));
-      if (rawQuery.includes('course')) queryVariants.push(rawQuery.replace(/course/g, 'couse'));
-      if (rawQuery.includes('webcast')) queryVariants.push(rawQuery.replace(/webcast/g, 'class'));
-      if (rawQuery.includes('class')) queryVariants.push(rawQuery.replace(/class/g, 'webcast'));
-      if (rawQuery.includes('streeming')) queryVariants.push(rawQuery.replace(/streeming/g, 'streaming'));
-      if (rawQuery.includes('streaming')) queryVariants.push(rawQuery.replace(/streaming/g, 'streeming'));
+      if (rawQuery.includes('couse')) queryVariants.push(rawQuery.replaceAll('couse', 'course'));
+      if (rawQuery.includes('course')) queryVariants.push(rawQuery.replaceAll('course', 'couse'));
+      if (rawQuery.includes('webcast')) queryVariants.push(rawQuery.replaceAll('webcast', 'class'));
+      if (rawQuery.includes('class')) queryVariants.push(rawQuery.replaceAll('class', 'webcast'));
+      if (rawQuery.includes('streeming')) queryVariants.push(rawQuery.replaceAll('streeming', 'streaming'));
+      if (rawQuery.includes('streaming')) queryVariants.push(rawQuery.replaceAll('streaming', 'streeming'));
 
       result = result.filter(v => {
         const title = (v.title || '').toLowerCase();
         const desc = (v.description || '').toLowerCase();
-        const tags = Array.isArray(v.tags) ? v.tags.map(t => typeof t === 'string' ? t.toLowerCase() : '').join(' ') : '';
+        const tags = Array.isArray(v.tags)
+          ? v.tags.map((tag) => (typeof tag === 'string' ? tag.toLowerCase() : '')).join(' ')
+          : '';
         return queryVariants.some(q => title.includes(q) || desc.includes(q) || tags.includes(q));
       });
     }
@@ -1246,9 +1249,6 @@ const UserDashboard = () => {
     return result;
   }, [hasFetchedExplore, exploreVideosList, getAllVideosList, searchQuery, selectedCategory, filterDifficulty, filterDuration, sortBy]);
 
-  // Backward compatibility helper pointing to the single memoized result
-  const getFilteredExploreVideos = () => filteredExploreVideos;
-
   // Video Card rendering block
   const VideoCard = ({ video, progress }) => {
     const isFav = favIds.has(video.id);
@@ -1259,13 +1259,6 @@ const UserDashboard = () => {
       const m = Math.floor(sec / 60);
       const s = sec % 60;
       return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-    };
-
-    const renderStars = (rating) => {
-      const r = rating || 4.5;
-      const fullStars = Math.floor(r);
-      const halfStar = r % 1 >= 0.5 ? '½' : '';
-      return '★'.repeat(fullStars) + halfStar + '☆'.repeat(5 - fullStars - (halfStar ? 1 : 0));
     };
 
     return (

@@ -4,6 +4,7 @@ import { useLanguage } from '../context/LanguageContext';
 import PaginatedTable from '../components/PaginatedTable';
 import { getAssetUrl } from '../utils/assetUrl';
 import { formatDate } from '../utils/dateFormatter';
+import { validatePassword } from '../utils/passwordPolicy';
 
 const Profile = () => {
   const { t } = useLanguage();
@@ -235,8 +236,9 @@ const Profile = () => {
       return;
     }
 
-    if (newPassword.length < 6) {
-      setError('New password must be at least 6 characters long');
+    const validation = validatePassword(newPassword);
+    if (!validation.isValid) {
+      setError(validation.firstError);
       return;
     }
 

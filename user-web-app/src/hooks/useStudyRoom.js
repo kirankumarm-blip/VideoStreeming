@@ -1,6 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
-import { getApiBaseUrl } from '../utils/apiUrl';
-import { getAssetBaseUrl } from '../utils/assetUrl';
+import { getApiBaseUrl, isApiBaseUrlConfigured, getApiConfigurationError } from '../utils/apiUrl';
 import { generateCorrelationId, handleFormApiError } from '../utils/formErrorHandler';
 import logger from '../utils/logger';
 
@@ -173,7 +172,15 @@ export const useStudyRoom = ({
     setStudyCreatingRoom(true);
     const clientCorrelationId = generateCorrelationId();
     try {
-      const apiBase = getApiBaseUrl() || getAssetBaseUrl();
+      if (!isApiBaseUrlConfigured()) {
+        triggerStudyBanner(
+          getApiConfigurationError({ requireConfigured: true }) ||
+            'API base URL is missing or invalid.'
+        );
+        return;
+      }
+
+      const apiBase = getApiBaseUrl();
       const res = await fetch(`${apiBase}/api/study-rooms/create`, {
         method: 'POST',
         headers: {

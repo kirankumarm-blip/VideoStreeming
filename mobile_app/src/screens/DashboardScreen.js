@@ -61,7 +61,7 @@ export default function DashboardScreen({ navigation }) {
         loadDownloads();
       }
     }
-  }, [activeTab]);
+  }, [activeTab, user?.role]);
 
   const loadDashboardData = async () => {
     setLoading(true);

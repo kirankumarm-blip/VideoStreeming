@@ -1,55 +1,125 @@
 /**
  * apiUrl.js - Centralized API URL and Polling Utility
  * Reads VITE_API_BASE_URL (Vite) and REACT_APP_API_BASE_URL (Webpack / CRA)
- * with support for exponential backoff and strict security isolation (no localStorage overrides).
+ * with origin allowlist validation, exponential backoff, and strict security isolation (no localStorage overrides).
  */
 
-export const getApiBaseUrl = () => {
-  let url = '';
+import logger from './logger';
+import { getConfiguredApiBaseUrl, isProductionEnv } from './envConfig';
 
-  // 1. Check Vite environment variable
+export const ALLOWED_ORIGINS = Object.freeze([
+  'https://uat-02-admin-api.darpanx.com',
+  'https://uat-02-api.darpanx.com',
+  'https://api.darpanx.com',
+  'https://api.lurnax.com',
+  'https://uat-api.lurnax.com',
+  'http://localhost:5000',
+  'http://localhost:5050',
+  'http://127.0.0.1:5000',
+  'http://127.0.0.1:5050'
+]);
+
+/**
+ * Validates that a configured API URL parses cleanly and belongs to ALLOWED_ORIGINS.
+ * @param {string} url - Candidate API base URL.
+ * @returns {string} Sanitized base URL without trailing slashes.
+ */
+export const validateApiOrigin = (url) => {
+  if (!url || typeof url !== 'string' || !url.trim()) {
+    throw new Error('Invalid API origin');
+  }
+
+  const trimmed = url.trim();
+  let parsed;
   try {
-    // eslint-disable-next-line no-new-func
-    const metaEnv = (new Function("try { return import.meta.env; } catch(e) { return null; }"))();
-    if (metaEnv && (metaEnv.VITE_API_BASE_URL || metaEnv.REACT_APP_API_BASE_URL)) {
-      url = metaEnv.VITE_API_BASE_URL || metaEnv.REACT_APP_API_BASE_URL || '';
-    }
-  } catch (e) {}
-
-  // 2. Check Webpack / CRA direct compile-time substitution
-  if (!url) {
-    try {
-      url = process.env.REACT_APP_API_BASE_URL || process.env.VITE_API_BASE_URL || '';
-    } catch (e) {}
+    parsed = new URL(trimmed);
+  } catch (e) {
+    throw new Error('Invalid API origin');
   }
 
-  // 3. Check window runtime override if present (for test harnesses, not localStorage)
-  if (!url && typeof window !== 'undefined') {
-    url = window.__API_BASE_URL__ || window.VITE_API_BASE_URL || '';
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Invalid API origin');
   }
 
-  return (url || '').trim().replace(/\/+$/, '');
+  if (!ALLOWED_ORIGINS.includes(parsed.origin)) {
+    throw new Error('Invalid API origin');
+  }
+
+  return trimmed.replace(/\/+$/, '');
+};
+
+export const getApiBaseUrl = () => {
+  const trimmed = getConfiguredApiBaseUrl();
+  if (!trimmed) {
+    return '';
+  }
+
+  return validateApiOrigin(trimmed);
 };
 
 /**
- * Validates whether an API base URL is available.
+ * Validates whether a valid, non-empty HTTP or HTTPS API base URL is configured.
  * @returns {boolean}
  */
 export const isApiBaseUrlConfigured = () => {
-  return Boolean(getApiBaseUrl() || (typeof process !== 'undefined' && (process.env?.REACT_APP_API_BASE_URL || process.env?.REACT_APP_WEBHOOK_BASE_URL)));
+  try {
+    const url = getApiBaseUrl();
+    if (!url || typeof url !== 'string' || !url.trim()) {
+      return false;
+    }
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    validateApiOrigin(url);
+    return true;
+  } catch (error) {
+    logger.warn('API base URL configuration check failed:', error?.message || error);
+    return false;
+  }
 };
 
 /**
- * Validates that required API base URL configuration is present.
- * Fails with a clear configuration error if required configuration is missing in production.
+ * Returns a human-readable API configuration error message when the API base URL
+ * is invalid/malformed or missing (when required), or null when valid.
+ * @param {object} [options]
+ * @param {boolean} [options.requireConfigured=false] - Require a configured URL even outside production
+ * @returns {string|null}
+ */
+export const getApiConfigurationError = ({ requireConfigured = false } = {}) => {
+  try {
+    const url = getApiBaseUrl();
+    if (!url) {
+      if (requireConfigured || isProductionEnv()) {
+        return '[API Configuration Error] Required API base URL is missing. Please define a valid HTTP or HTTPS REACT_APP_API_BASE_URL in your environment.';
+      }
+      return null;
+    }
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '[API Configuration Error] Invalid API base URL protocol. Only HTTP and HTTPS URLs are accepted.';
+    }
+    validateApiOrigin(url);
+    return null;
+  } catch (e) {
+    return `[API Configuration Error] ${e?.message || 'API base URL is invalid or malformed.'}`;
+  }
+};
+
+/**
+ * Validates that required API base URL configuration is present and points to an allowlisted origin.
+ * Fails with a clear configuration error if required configuration is missing in production or origin is invalid.
  * @returns {boolean}
  */
 export const validateApiConfiguration = () => {
   const url = getApiBaseUrl();
-  if (!url && typeof process !== 'undefined' && process.env?.NODE_ENV === 'production') {
+  if (!url && isProductionEnv()) {
     const errorMsg = '[API Configuration Error] Required API base URL is missing. Please define REACT_APP_API_BASE_URL in your environment.';
     console.error(errorMsg);
     throw new Error(errorMsg);
+  }
+  if (url) {
+    validateApiOrigin(url);
   }
   return true;
 };

@@ -14,21 +14,17 @@ import logoImg from '../assets/logo.png';
 import { decryptUrl } from '../utils/crypto';
 import { getAssetUrl } from '../utils/assetUrl';
 import { formatDate, isValidDob, formatDobForSubmission } from '../utils/dateFormatter';
-import { getUserStatusConfig, USER_STATUS_CONFIG } from '../utils/statusConfig';
+import { getUserStatusConfig } from '../utils/statusConfig';
 import { formatMetricValue, getMetricNumber } from '../utils/metricFormatter';
 import logger from '../utils/logger';
 import { toast } from '../context/ToastContext';
-export { getUserStatusConfig, USER_STATUS_CONFIG };
+export { getUserStatusConfig, USER_STATUS_CONFIG } from '../utils/statusConfig';
 
 const resolveMediaUrl = (rawUrl) => {
   if (!rawUrl || typeof rawUrl !== 'string') return '';
-  let url = decryptUrl(rawUrl).trim();
+  const url = decryptUrl(rawUrl).trim();
   if (!url) return '';
-  url = url.replace(/([^:])\/\/+/g, '$1/');
-  if (url.startsWith('/uploads')) {
-    return getAssetUrl(url);
-  }
-  return url;
+  return getAssetUrl(url);
 };
 
 const resolveThumbnailUrl = (item) => {
@@ -173,12 +169,7 @@ const SuperAdminDashboard = ({ isSidebarOpen, toggleSidebar, theme }) => {
     admin_id: ''
   });
 
-  useEffect(() => {
-    if (showAdminModal) {
-      if (statesList.length === 0) fetchStates();
-      if (genders.length === 0) fetchGenders();
-    }
-  }, [showAdminModal]);
+  const superAdminEffectsRef = useRef({});
 
   const fetchStates = async () => {
     setLoadingStates(true);
@@ -672,7 +663,7 @@ const SuperAdminDashboard = ({ isSidebarOpen, toggleSidebar, theme }) => {
   const [showCategoryModal, setShowCategoryModal] = useState(false);
 
   // Sub Categories CRUD states
-  const [subCategories, setSubCategories] = useState([]);
+  const [, setSubCategories] = useState([]);
   const [subCategoryForm, setSubCategoryForm] = useState({ id: '', cat_id: '', name: '', description: '' });
   const [editingSubCategory, setEditingSubCategory] = useState(null);
   const [showSubCategoryModal, setShowSubCategoryModal] = useState(false);
@@ -690,13 +681,7 @@ const SuperAdminDashboard = ({ isSidebarOpen, toggleSidebar, theme }) => {
   const [users, setUsers] = useState([]);
 
   // New State variables for dynamic sections
-  const [userAnalytics, setUserAnalytics] = useState(null);
-  const [contentAnalytics, setContentAnalytics] = useState(null);
-  const [revenueAnalytics, setRevenueAnalytics] = useState(null);
-  const [engagementAnalytics, setEngagementAnalytics] = useState(null);
-  const [streamingAnalytics, setStreamingAnalytics] = useState(null);
-  
-  const [liveStreams, setLiveStreams] = useState([]);
+  const [liveStreams] = useState([]);
   const [serverMonitoring, setServerMonitoring] = useState(null);
   const [securityMonitoring, setSecurityMonitoring] = useState(null);
   const [systemAlerts, setSystemAlerts] = useState([]);
@@ -719,89 +704,94 @@ const SuperAdminDashboard = ({ isSidebarOpen, toggleSidebar, theme }) => {
   }, []);
   
   const [moderationReports, setModerationReports] = useState({ reportedVideos: [], reportedUsers: [], copyrightIssues: [], spamDetection: [] });
-  const [transactions, setTransactions] = useState([]);
   const [settings, setSettings] = useState({});
   const [dropdownClients, setDropdownClients] = useState([{ id: '0', name: 'Super Admin' }]);
   const [selectedClientId, setSelectedClientId] = useState('0');
   const selectedAdminId = selectedClientId;
-  const setSelectedAdminId = setSelectedClientId;
-  const dropdownAdmins = dropdownClients;
-  const setDropdownAdmins = setDropdownClients;
-  const handleAdminChange = (e) => handleClientChange(e);
   const fetchDropdownAdmins = (currentTab) => fetchDropdownClients(currentTab);
   const [genders, setGenders] = useState([]);
+  const adminModalStatesCount = statesList.length;
+  const adminModalGendersCount = genders.length;
+
+  useEffect(() => {
+    if (showAdminModal) {
+      if (adminModalStatesCount === 0) superAdminEffectsRef.current.fetchStates?.();
+      if (adminModalGendersCount === 0) superAdminEffectsRef.current.fetchGenders?.();
+    }
+  }, [showAdminModal, adminModalStatesCount, adminModalGendersCount]);
   const [selectedReportType, setSelectedReportType] = useState('user_activity');
   const [reportData, setReportData] = useState([]);
-  const [reportLoading, setReportLoading] = useState(false);
+  const [, setReportLoading] = useState(false);
   const isFetchingDashboardRef = useRef(false);
   const lastFetchedDashboardRef = useRef(null);
+  const dropdownClientsCount = dropdownClients.length;
+  const authorAdminStateId = authorAdminForm.state_id;
+  const authorAdminState = authorAdminForm.state;
 
   useEffect(() => {
     if (['categories', 'sub_categories', 'video_upload', 'course_upload', 'course_draft', 'course_all'].includes(activeTab)) {
       setLoading(false);
       return;
     }
-    if (dropdownClients.length === 0) {
-      fetchDropdownClients(activeTab);
+    if (dropdownClientsCount === 0) {
+      superAdminEffectsRef.current.fetchDropdownClients?.(activeTab);
     }
     if (activeTab === 'overview') {
-      fetchDashboardData('overview', selectedClientId);
+      superAdminEffectsRef.current.fetchDashboardData?.('overview', selectedClientId);
     }
     if (activeTab === 'analytics' || activeTab.includes('analytics')) {
-      fetchDashboardData('analytics', selectedClientId);
+      superAdminEffectsRef.current.fetchDashboardData?.('analytics', selectedClientId);
     }
     if (activeTab === 'admins_all') {
-      fetchAdmins();
+      superAdminEffectsRef.current.fetchAdmins?.();
     }
     if (activeTab === 'realtime' || activeTab.includes('sys_') || activeTab.includes('sec_')) {
-      fetchMonitoringData();
+      superAdminEffectsRef.current.fetchMonitoringData?.();
     }
     if (activeTab === 'admins_logs') {
-      fetchAdminLogs();
+      superAdminEffectsRef.current.fetchAdminLogs?.();
     }
     if (activeTab.includes('subs_')) {
-      fetchSubscriptionData();
+      superAdminEffectsRef.current.fetchSubscriptionData?.();
     }
     if (activeTab === 'content_approval' || activeTab === 'content_reported') {
-      fetchModerationData();
+      superAdminEffectsRef.current.fetchModerationData?.();
     }
     if (activeTab.includes('set_')) {
-      fetchSettingsData();
+      superAdminEffectsRef.current.fetchSettingsData?.();
     }
     if (activeTab === 'rep_export') {
-      fetchReportData(selectedReportType, selectedClientId);
+      superAdminEffectsRef.current.fetchReportData?.(selectedReportType, selectedClientId);
     }
     if (activeTab === 'users_all' || activeTab.startsWith('users_')) {
       setUsers([]);
-      fetchUsers();
+      superAdminEffectsRef.current.fetchUsers?.();
     }
     if (activeTab === 'client_management') {
-      fetchClients();
+      superAdminEffectsRef.current.fetchClients?.();
     }
     if (activeTab === 'author_admin') {
-      fetchAuthorAdmins();
+      superAdminEffectsRef.current.fetchAuthorAdmins?.();
     }
-  }, [activeTab, selectedClientId, selectedReportType]);
+  }, [activeTab, selectedClientId, selectedReportType, dropdownClientsCount]);
 
   useEffect(() => {
     if (showClientModal || showAuthorAdminModal) {
-      if (statesList.length === 0) fetchStates();
+      if (adminModalStatesCount === 0) superAdminEffectsRef.current.fetchStates?.();
     }
     if (showAuthorAdminModal) {
-      if (genders.length === 0) fetchGenders();
-      if (authorAdminForm.state_id || authorAdminForm.state) {
-        fetchCities(authorAdminForm.state_id || authorAdminForm.state);
+      if (adminModalGendersCount === 0) superAdminEffectsRef.current.fetchGenders?.();
+      if (authorAdminStateId || authorAdminState) {
+        superAdminEffectsRef.current.fetchCities?.(authorAdminStateId || authorAdminState);
       }
     }
-  }, [showClientModal, showAuthorAdminModal]);
+  }, [showClientModal, showAuthorAdminModal, adminModalStatesCount, adminModalGendersCount, authorAdminStateId, authorAdminState]);
 
   useEffect(() => {
     if (showAdminModal || activeTab === 'admins_create') {
       fetchAdminClientsOptions();
     }
   }, [showAdminModal, activeTab]);
-
-  const fetchAnalyticsData = async () => {};
 
   const fetchMonitoringData = async () => {
     try {
@@ -851,15 +841,6 @@ const SuperAdminDashboard = ({ isSidebarOpen, toggleSidebar, theme }) => {
       setSettings(s);
     } catch (err) {
       console.error('Failed to load settings data', err);
-    }
-  };
-
-  const fetchTransactions = async () => {
-    try {
-      const txs = await api.payments.getTransactions();
-      setTransactions(txs);
-    } catch (e) {
-      console.error(e);
     }
   };
 
@@ -954,7 +935,7 @@ const SuperAdminDashboard = ({ isSidebarOpen, toggleSidebar, theme }) => {
       }
     } catch (err) {
       if (err.status === 403 || err.statusCode === 403 || err.isForbidden || err.response?.status === 403) {
-        navigate('/unauthorized', { replace: true, state: { attemptedRoles: ['super_admin'] } });
+        navigate('/unauthorized', { replace: true });
         return;
       }
       setError('Failed to load dashboard data');
@@ -1450,19 +1431,6 @@ const SuperAdminDashboard = ({ isSidebarOpen, toggleSidebar, theme }) => {
     }
   };
 
-  const handleDeleteCategory = (id) => {
-    showConfirmDelete('Are you sure you want to delete this category?', async () => {
-      try {
-        await api.vdcategories.deleteCategory(id);
-        fetchCategories();
-        fetchDashboardData();
-        showSuccess("Category deleted successfully!");
-      } catch (err) {
-        showError(err.message || 'Failed to delete category');
-      }
-    });
-  };
-
   // --- Sub Category CRUD Handlers ---
   const handleSubCategorySubmit = async (e) => {
     e.preventDefault();
@@ -1531,19 +1499,6 @@ const SuperAdminDashboard = ({ isSidebarOpen, toggleSidebar, theme }) => {
         showError(err?.message || 'Failed to save sub category');
       }
     }
-  };
-
-  const handleDeleteSubCategory = (id) => {
-    showConfirmDelete('Are you sure you want to delete this sub category?', async () => {
-      try {
-        await api.vdcategories.deleteSubCategory(id);
-        setSubCategories(prev => (prev || []).filter(s => String(s.id || s.sub_category_id) !== String(id)));
-        await fetchSubCategories();
-        showSuccess("Sub category deleted successfully!");
-      } catch (err) {
-        showError(err.message || 'Failed to delete sub category');
-      }
-    });
   };
 
   // --- Client Management Handlers ---
@@ -1822,7 +1777,7 @@ const SuperAdminDashboard = ({ isSidebarOpen, toggleSidebar, theme }) => {
           for (const row of dataToExport) {
             const values = headers.map(h => {
               const val = row[h];
-              const escaped = ('' + (val ?? '')).replace(/"/g, '""');
+              const escaped = ('' + (val ?? '')).replaceAll('"', '""');
               return `"${escaped}"`;
             });
             csvRows.push(values.join(','));
@@ -2024,31 +1979,30 @@ const SuperAdminDashboard = ({ isSidebarOpen, toggleSidebar, theme }) => {
     { label: 'Sun', count: 32 }
   ];
 
-  const top10VideosData = [
-    { name: 'React Course', count: 520 },
-    { name: 'Flutter UI', count: 410 },
-    { name: 'Python Basics', count: 380 },
-    { name: 'Node.js Complete', count: 310 },
-    { name: 'Docker 101', count: 280 },
-    { name: 'SQL Queries', count: 240 },
-    { name: 'Git & GitHub', count: 190 },
-    { name: 'AWS Cloud', count: 180 },
-    { name: 'CSS Flexbox', count: 150 },
-    { name: 'NextJS App', count: 120 }
-  ];
-
-  const engagementShare = [
-    { label: 'Completed Watching', count: 40 },
-    { label: 'Partially Watched', count: 45 },
-    { label: 'Not Started', count: 15 }
-  ];
-
   const deviceShare = [
     { label: 'Android Users', count: 55 },
     { label: 'iOS Users', count: 25 },
     { label: 'Web Users', count: 15 },
     { label: 'Smart TV Users', count: 5 }
   ];
+
+  superAdminEffectsRef.current = {
+    fetchStates,
+    fetchGenders,
+    fetchCities,
+    fetchDropdownClients,
+    fetchDashboardData,
+    fetchAdmins,
+    fetchMonitoringData,
+    fetchAdminLogs,
+    fetchSubscriptionData,
+    fetchModerationData,
+    fetchSettingsData,
+    fetchReportData,
+    fetchUsers,
+    fetchClients,
+    fetchAuthorAdmins
+  };
 
   return (
     <div style={{ display: 'flex', height: 'calc(100vh - 60px)', background: 'var(--bg-primary)', marginLeft: 0, width: '100%', maxWidth: '100vw', overflow: 'hidden' }}>
@@ -2193,7 +2147,7 @@ const SuperAdminDashboard = ({ isSidebarOpen, toggleSidebar, theme }) => {
               >
                 <span style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                   <i className={section.iconClass || 'fa-solid fa-circle'} style={{ fontSize: '15px', color: section.iconColor || 'var(--accent-primary)', width: '18px', textAlign: 'center' }}></i>
-                  <span>{t('admin.menu.' + section.title.toLowerCase().replace(/ & /g, '_and_').replace(/\s+/g, '_'), section.title)}</span>
+                  <span>{t('admin.menu.' + section.title.toLowerCase().replaceAll(' & ', '_and_').replace(/\s+/g, '_'), section.title)}</span>
                 </span>
                 {!isDashboard && !isReports && !isClientMgmt && !isAuthorAdmin && (
                   <i className={`fa-solid ${expandedSections[section.title] ? 'fa-chevron-down' : 'fa-chevron-right'}`} style={{ fontSize: '11px', opacity: 0.7 }}></i>
@@ -2275,7 +2229,7 @@ const SuperAdminDashboard = ({ isSidebarOpen, toggleSidebar, theme }) => {
                 if (activeTab === 'sub_categories') return t('admin.menu.sub_categories', 'Sub Category');
                 if (activeTab === 'client_management') return t('admin.menu.client_management', 'Client Management');
                 if (activeTab === 'rep_export' || activeTab.startsWith('rep_')) return t('admin.menu.reports', 'Reports');
-                return t('admin.menu.' + activeTab, activeTab.replace(/_/g, ' '));
+                return t('admin.menu.' + activeTab, activeTab.replaceAll('_', ' '));
               })()}
             </h1>
             <p style={{ color: 'var(--text-secondary)' }}>{t('admin.superAdminHub', 'Super Admin Command & Control Hub')}</p>
@@ -3109,7 +3063,11 @@ const SuperAdminDashboard = ({ isSidebarOpen, toggleSidebar, theme }) => {
               <div className="animate-fade-in glass-card">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '24px' }}>
                   <h2 style={{ fontSize: '20px', textTransform: 'capitalize' }}>
-                    {activeTab === 'users_all' ? 'All Users' : (activeTab === 'users_blocked' ? 'Blocked Users' : activeTab.replace(/_/g, ' '))}
+                    {(() => {
+                      if (activeTab === 'users_all') return 'All Users';
+                      if (activeTab === 'users_blocked') return 'Blocked Users';
+                      return activeTab.replaceAll('_', ' ');
+                    })()}
                   </h2>
                 </div>
 
@@ -3513,7 +3471,7 @@ const SuperAdminDashboard = ({ isSidebarOpen, toggleSidebar, theme }) => {
             {activeTab.startsWith('subs_') && activeTab !== 'subs_plans' && (
               <div className="animate-fade-in glass-card">
                 <h2 style={{ fontSize: '20px', marginBottom: '24px', textTransform: 'capitalize' }}>
-                  {activeTab.replace(/_/g, ' ')}
+                  {activeTab.replaceAll('_', ' ')}
                 </h2>
                 <div className="table-container">
                   <PaginatedTable
@@ -3855,7 +3813,7 @@ const SuperAdminDashboard = ({ isSidebarOpen, toggleSidebar, theme }) => {
             {activeTab.startsWith('set_') && (
               <div className="animate-fade-in glass-card" style={{ maxWidth: '540px', margin: '0 auto' }}>
                 <h2 style={{ fontSize: '20px', marginBottom: '24px', textTransform: 'capitalize' }}>
-                  {activeTab.replace('set_', '').replace(/_/g, ' ')} Settings
+                  {activeTab.replace('set_', '').replaceAll('_', ' ')} Settings
                 </h2>
                 <form onSubmit={async (e) => {
                   e.preventDefault();
@@ -3958,10 +3916,10 @@ const SuperAdminDashboard = ({ isSidebarOpen, toggleSidebar, theme }) => {
              !activeTab.startsWith('set_') && (
               <div className="glass-card animate-fade-in" style={{ padding: '32px' }}>
                 <h2 style={{ fontSize: '20px', marginBottom: '12px', textTransform: 'capitalize' }}>
-                  {activeTab.replace(/_/g, ' ').replace('admins', 'Admin').replace('users', 'User').replace('content', 'Content').replace('subs', 'Subscription').replace('notif', 'Notification').replace('sec', 'Security').replace('rep', 'Report').replace('set', 'Settings').replace('sys', 'System').replace('supp', 'Support')} Module
+                  {activeTab.replaceAll('_', ' ').replace('admins', 'Admin').replace('users', 'User').replace('content', 'Content').replace('subs', 'Subscription').replace('notif', 'Notification').replace('sec', 'Security').replace('rep', 'Report').replace('set', 'Settings').replace('sys', 'System').replace('supp', 'Support')} Module
                 </h2>
                 <p style={{ color: 'var(--text-secondary)', fontSize: '14px', marginBottom: '24px' }}>
-                  This page represents the dedicated portal for **{activeTab.replace(/_/g, ' ').toUpperCase()}**. Full mock details, telemetry records, and security compliance metrics are synchronized with the cloud core.
+                  This page represents the dedicated portal for **{activeTab.replaceAll('_', ' ').toUpperCase()}**. Full mock details, telemetry records, and security compliance metrics are synchronized with the cloud core.
                 </p>
                 
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '24px', marginTop: '24px' }}>
@@ -4025,7 +3983,7 @@ const SuperAdminDashboard = ({ isSidebarOpen, toggleSidebar, theme }) => {
                   if (url.startsWith('/uploads')) {
                     const ext = url.split('.').pop().toLowerCase();
                     if (['mp4', 'webm', 'ogg'].includes(ext)) {
-                      return `http://localhost:5000${url}`;
+                      return getAssetUrl(url);
                     }
                     return 'https://www.w3schools.com/html/mov_bbb.mp4';
                   }

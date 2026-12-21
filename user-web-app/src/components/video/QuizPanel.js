@@ -10,9 +10,13 @@ const QuizPanel = ({
   handleSubmitQuiz,
   handleCloseQuizModal,
   handleRetakeQuiz,
+  handleRetryQuiz,
   onViewCertificate
 }) => {
   if (!quizModal || !quizModal.show) return null;
+
+  const hasQuestions = Array.isArray(quizModal.questions) && quizModal.questions.length > 0;
+  const isUnavailable = !quizModal.completed && !quizModal.loading && (Boolean(quizModal.error) || !hasQuestions);
 
   return ReactDOM.createPortal(
     <div style={{
@@ -63,7 +67,7 @@ const QuizPanel = ({
             </div>
           </div>
 
-          {!quizModal.completed && (
+          {!quizModal.completed && !quizModal.loading && !isUnavailable && hasQuestions && (
             <span style={{
               fontSize: '12px',
               fontWeight: 700,
@@ -79,7 +83,7 @@ const QuizPanel = ({
         </div>
 
         {/* Quiz Progress Bar */}
-        {!quizModal.completed && (
+        {!quizModal.completed && !quizModal.loading && !isUnavailable && hasQuestions && (
           <div style={{ width: '100%', height: '4px', backgroundColor: 'var(--bg-tertiary, #2a2a38)' }}>
             <div style={{
               width: `${((quizModal.currentIdx + 1) / quizModal.questions.length) * 100}%`,
@@ -92,7 +96,52 @@ const QuizPanel = ({
 
         {/* Quiz Body Content */}
         <div style={{ padding: '24px', overflowY: 'auto', flex: 1 }}>
-          {!quizModal.completed ? (() => {
+          {quizModal.loading ? (
+            <div style={{ textAlign: 'center', padding: '40px 20px', color: 'var(--text-secondary, #a1a1aa)' }}>
+              <span style={{ fontSize: '32px', display: 'block', marginBottom: '12px' }}>⏳</span>
+              <p style={{ margin: 0, fontSize: '14px', fontWeight: 600 }}>Loading chapter quiz...</p>
+            </div>
+          ) : isUnavailable ? (
+            <div style={{
+              textAlign: 'center',
+              padding: '36px 20px',
+              borderRadius: '14px',
+              backgroundColor: 'rgba(239, 68, 68, 0.08)',
+              border: '1px solid rgba(239, 68, 68, 0.3)',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              gap: '12px'
+            }}>
+              <span style={{ fontSize: '36px' }}>⚠️</span>
+              <h4 style={{ margin: 0, fontSize: '16px', fontWeight: 700, color: 'var(--text-primary, #ffffff)' }}>
+                {quizModal.error || 'Quiz unavailable. Please try again.'}
+              </h4>
+              <p style={{ margin: 0, fontSize: '13px', color: 'var(--text-secondary, #a1a1aa)' }}>
+                Unable to load quiz questions from the server for this chapter.
+              </p>
+              {handleRetryQuiz && (
+                <button
+                  type="button"
+                  onClick={handleRetryQuiz}
+                  className="btn btn-primary"
+                  style={{
+                    marginTop: '6px',
+                    padding: '9px 22px',
+                    fontSize: '13px',
+                    backgroundColor: '#e50914',
+                    border: 'none',
+                    color: '#ffffff',
+                    borderRadius: '8px',
+                    fontWeight: 600,
+                    cursor: 'pointer'
+                  }}
+                >
+                  🔄 Retry
+                </button>
+              )}
+            </div>
+          ) : !quizModal.completed ? (() => {
             const currentQ = quizModal.questions[quizModal.currentIdx];
             if (!currentQ) return null;
             const selectedOpt = quizModal.userAnswers[currentQ.id];
@@ -404,7 +453,36 @@ const QuizPanel = ({
           alignItems: 'center',
           backgroundColor: 'var(--bg-primary, #12121a)'
         }}>
-          {!quizModal.completed ? (
+          {quizModal.loading || isUnavailable ? (
+            <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', alignItems: 'center' }}>
+              <button
+                onClick={handleCloseQuizModal}
+                className="btn btn-secondary"
+                style={{ padding: '8px 20px', fontSize: '13px', borderRadius: '8px', cursor: 'pointer' }}
+              >
+                Close
+              </button>
+              {!quizModal.loading && handleRetryQuiz && (
+                <button
+                  type="button"
+                  onClick={handleRetryQuiz}
+                  className="btn btn-primary"
+                  style={{
+                    padding: '8px 22px',
+                    fontSize: '13px',
+                    backgroundColor: '#e50914',
+                    border: 'none',
+                    color: '#ffffff',
+                    borderRadius: '8px',
+                    fontWeight: 600,
+                    cursor: 'pointer'
+                  }}
+                >
+                  🔄 Retry
+                </button>
+              )}
+            </div>
+          ) : !quizModal.completed ? (
             <>
               <button
                 onClick={handleCloseQuizModal}

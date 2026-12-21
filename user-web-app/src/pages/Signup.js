@@ -27,6 +27,22 @@ const Signup = () => {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+  const [acceptedTerms, setAcceptedTerms] = useState(false);
+  const [acceptedPrivacy, setAcceptedPrivacy] = useState(false);
+  const [termsAcceptedAt, setTermsAcceptedAt] = useState(null);
+  const [privacyAcceptedAt, setPrivacyAcceptedAt] = useState(null);
+
+  const handleTermsChange = (e) => {
+    const isChecked = e.target.checked;
+    setAcceptedTerms(isChecked);
+    setTermsAcceptedAt(isChecked ? new Date().toISOString() : null);
+  };
+
+  const handlePrivacyChange = (e) => {
+    const isChecked = e.target.checked;
+    setAcceptedPrivacy(isChecked);
+    setPrivacyAcceptedAt(isChecked ? new Date().toISOString() : null);
+  };
   
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -169,7 +185,16 @@ const Signup = () => {
       showError('Passwords do not match');
       return;
     }
+    if (!acceptedTerms) {
+      showError("Please agree to XLURN's Terms of Service to create an account.");
+      return;
+    }
+    if (!acceptedPrivacy) {
+      showError("Please agree to XLURN's Privacy Policy to create an account.");
+      return;
+    }
 
+    const consentTimestamp = new Date().toISOString();
     setLoading(true);
 
     try {
@@ -184,7 +209,17 @@ const Signup = () => {
         country_iso: selectedCountry.code,
         mobile: phoneValidation.nationalNumber,
         password,
-        type: 'selfSignUp'
+        type: 'selfSignUp',
+        acceptedTerms: true,
+        acceptedPrivacy: true,
+        accepted_terms: true,
+        accepted_privacy: true,
+        termsAcceptedAt: termsAcceptedAt || consentTimestamp,
+        privacyAcceptedAt: privacyAcceptedAt || consentTimestamp,
+        terms_accepted_at: termsAcceptedAt || consentTimestamp,
+        privacy_accepted_at: privacyAcceptedAt || consentTimestamp,
+        acceptedAt: consentTimestamp,
+        accepted_at: consentTimestamp
       });
       showSuccess('user creates successfully', () => {
         navigate('/login');
@@ -375,7 +410,7 @@ const Signup = () => {
             {success}
           </div>
         )}
-        <form onSubmit={handleSignupSubmit}>
+        <form aria-label="Sign up form" onSubmit={handleSignupSubmit}>
           <h2 style={{ fontSize: '22px', fontWeight: 700, marginBottom: '24px', textAlign: 'center' }}>
             {t('auth.signUp')}
           </h2>
@@ -569,7 +604,117 @@ const Signup = () => {
             </div>
           </div>
 
-          <button type="submit" className="btn btn-primary" style={{ width: '100%', marginBottom: '16px', display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '8px' }} disabled={loading}>
+          {/* Legal Agreement & Required Consent Checkboxes */}
+          <div style={{
+            marginBottom: '20px',
+            padding: '14px 16px',
+            borderRadius: '10px',
+            border: '1px solid var(--border-color)',
+            background: 'rgba(148, 163, 184, 0.06)',
+            fontSize: '13px',
+            color: 'var(--text-secondary)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '10px'
+          }}>
+            <div style={{ fontWeight: 600, color: 'var(--text-primary)', fontSize: '12px' }}>
+              By creating an account, you agree to XLURN&apos;s Terms of Service and Privacy Policy:
+            </div>
+
+            <label
+              htmlFor="signup-accept-terms"
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: '10px',
+                cursor: 'pointer',
+                fontSize: '13px',
+                lineHeight: 1.4,
+                color: 'var(--text-primary)'
+              }}
+            >
+              <input
+                id="signup-accept-terms"
+                type="checkbox"
+                checked={acceptedTerms}
+                onChange={handleTermsChange}
+                required
+                style={{
+                  marginTop: '2px',
+                  width: '16px',
+                  height: '16px',
+                  accentColor: 'var(--accent-primary)',
+                  cursor: 'pointer',
+                  flexShrink: 0
+                }}
+              />
+              <span>
+                I accept XLURN&apos;s{' '}
+                <Link
+                  to="/terms"
+                  onClick={(e) => e.stopPropagation()}
+                  style={{ color: 'var(--accent-primary)', textDecoration: 'none', fontWeight: 600 }}
+                >
+                  Terms of Service
+                </Link>
+              </span>
+            </label>
+
+            <label
+              htmlFor="signup-accept-privacy"
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: '10px',
+                cursor: 'pointer',
+                fontSize: '13px',
+                lineHeight: 1.4,
+                color: 'var(--text-primary)'
+              }}
+            >
+              <input
+                id="signup-accept-privacy"
+                type="checkbox"
+                checked={acceptedPrivacy}
+                onChange={handlePrivacyChange}
+                required
+                style={{
+                  marginTop: '2px',
+                  width: '16px',
+                  height: '16px',
+                  accentColor: 'var(--accent-primary)',
+                  cursor: 'pointer',
+                  flexShrink: 0
+                }}
+              />
+              <span>
+                I accept XLURN&apos;s{' '}
+                <Link
+                  to="/privacy"
+                  onClick={(e) => e.stopPropagation()}
+                  style={{ color: 'var(--accent-primary)', textDecoration: 'none', fontWeight: 600 }}
+                >
+                  Privacy Policy
+                </Link>
+              </span>
+            </label>
+          </div>
+
+          <button
+            type="submit"
+            className="btn btn-primary"
+            style={{
+              width: '100%',
+              marginBottom: '16px',
+              display: 'flex',
+              justifyContent: 'center',
+              alignItems: 'center',
+              gap: '8px',
+              opacity: (loading || !acceptedTerms || !acceptedPrivacy) ? 0.65 : 1,
+              cursor: (loading || !acceptedTerms || !acceptedPrivacy) ? 'not-allowed' : 'pointer'
+            }}
+            disabled={loading || !acceptedTerms || !acceptedPrivacy}
+          >
             {loading ? (
               <>
                 <style>{`
@@ -593,7 +738,7 @@ const Signup = () => {
             </Link>
           </div>
 
-          {/* Legal Agreement Notice */}
+          {/* Support & Legal Links */}
           <div style={{
             marginTop: '20px',
             paddingTop: '16px',
@@ -602,22 +747,14 @@ const Signup = () => {
             fontSize: '12px',
             color: 'var(--text-secondary)',
             display: 'flex',
-            flexDirection: 'column',
-            gap: '6px'
+            justifyContent: 'center',
+            gap: '14px'
           }}>
-            <div>
-              By creating an account, you agree to XLURN's{' '}
-              <Link to="/terms" style={{ color: 'var(--accent-primary)', textDecoration: 'none', fontWeight: 600 }}>Terms of Service</Link>
-              {' '}and{' '}
-              <Link to="/privacy" style={{ color: 'var(--accent-primary)', textDecoration: 'none', fontWeight: 600 }}>Privacy Policy</Link>.
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'center', gap: '14px', marginTop: '2px' }}>
-              <Link to="/faq" style={{ color: 'var(--text-secondary)', textDecoration: 'none' }}>Help & FAQ</Link>
-              <span>•</span>
-              <Link to="/privacy" style={{ color: 'var(--text-secondary)', textDecoration: 'none' }}>Privacy Policy</Link>
-              <span>•</span>
-              <Link to="/terms" style={{ color: 'var(--text-secondary)', textDecoration: 'none' }}>Terms & Conditions</Link>
-            </div>
+            <Link to="/faq" style={{ color: 'var(--text-secondary)', textDecoration: 'none' }}>Help & FAQ</Link>
+            <span>•</span>
+            <Link to="/privacy" style={{ color: 'var(--text-secondary)', textDecoration: 'none' }}>Privacy Policy</Link>
+            <span>•</span>
+            <Link to="/terms" style={{ color: 'var(--text-secondary)', textDecoration: 'none' }}>Terms & Conditions</Link>
           </div>
         </form>
       </div>

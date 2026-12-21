@@ -1,5 +1,12 @@
 import React from 'react';
+import { render, screen } from '@testing-library/react';
+import { MemoryRouter, Routes, Route, useLocation } from 'react-router-dom';
+import * as rolesModule from '../../constants/roles';
 import { ROLES, normalizeRole, hasPermission, ROLE_LABELS } from '../../constants/roles';
+import RoleRoute from './RoleRoute';
+import Unauthorized from '../../pages/Unauthorized';
+import * as AuthContextModule from '../../context/AuthContext';
+import { SESSION_TTL_MS } from '../../services/api';
 
 describe('RBAC Roles and Permission Utilities', () => {
   describe('normalizeRole', () => {
@@ -45,6 +52,25 @@ describe('RBAC Roles and Permission Utilities', () => {
       expect(normalizeRole(null)).toBe('unknown');
       expect(normalizeRole(undefined)).toBe('unknown');
       expect(normalizeRole('')).toBe('unknown');
+      expect(normalizeRole({})).toBe('unknown');
+    });
+
+    test('resolves unrecognised or misspelled roles to unknown and logs a warning', () => {
+      const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+
+      expect(normalizeRole('moderator')).toBe('unknown');
+      expect(normalizeRole('admn')).toBe('unknown');
+      expect(normalizeRole('super_admn')).toBe('unknown');
+      expect(normalizeRole(99)).toBe('unknown');
+      expect(normalizeRole({ role: 'custom_manager' })).toBe('unknown');
+
+      expect(warnSpy).toHaveBeenCalledWith('Unrecognised role:', 'moderator');
+      expect(warnSpy).toHaveBeenCalledWith('Unrecognised role:', 'admn');
+      expect(warnSpy).toHaveBeenCalledWith('Unrecognised role:', 'super_admn');
+      expect(warnSpy).toHaveBeenCalledWith('Unrecognised role:', '99');
+      expect(warnSpy).toHaveBeenCalledWith('Unrecognised role:', 'custom_manager');
+
+      warnSpy.mockRestore();
     });
   });
 
@@ -81,6 +107,19 @@ describe('RBAC Roles and Permission Utilities', () => {
       expect(hasPermission(null, [ROLES.ADMIN])).toBe(false);
       expect(hasPermission(ROLES.ADMIN, [])).toBe(false);
       expect(hasPermission(ROLES.ADMIN, null)).toBe(false);
+    });
+
+    test('Enforces default-deny for unrecognised roles even when listed in allowedRoles', () => {
+      const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+
+      expect(hasPermission('moderator', ['moderator'])).toBe(false);
+      expect(hasPermission('admn', ['admn'])).toBe(false);
+      expect(hasPermission('unknown', ['unknown'])).toBe(false);
+      expect(hasPermission({ role: 'guest_admin' }, ['guest_admin', ROLES.ADMIN])).toBe(false);
+      expect(hasPermission(ROLES.SUPER_ADMIN, ['admn'])).toBe(false);
+      expect(hasPermission(ROLES.ADMIN, ['unknown'])).toBe(false);
+
+      warnSpy.mockRestore();
     });
   });
 
@@ -127,6 +166,150 @@ describe('RBAC Roles and Permission Utilities', () => {
       // Ensure 403 is flagged as forbidden
       expect(forbiddenError.status).toBe(403);
       expect(forbiddenError.isForbidden).toBe(true);
+    });
+  });
+
+  describe('RoleRoute Single Permission Check via canAccess()', () => {
+    afterEach(() => {
+      jest.restoreAllMocks();
+      localStorage.clear();
+      sessionStorage.clear();
+    });
+
+    test('evaluates permission once using canAccess(allowedRoles) when authorized', () => {
+      const canAccessMock = jest.fn().mockReturnValue(true);
+      const hasPermissionSpy = jest.spyOn(rolesModule, 'hasPermission');
+      jest.spyOn(AuthContextModule, 'useAuth').mockReturnValue({
+        canAccess: canAccessMock,
+        user: { id: 'a1', role: ROLES.ADMIN },
+        role: ROLES.ADMIN
+      });
+
+      render(
+        <MemoryRouter initialEntries={['/admin']}>
+          <Routes>
+            <Route
+              path="/admin"
+              element={
+                <RoleRoute allowedRoles={[ROLES.ADMIN, ROLES.AUTHOR_ADMIN]}>
+                  <div>Admin Content</div>
+                </RoleRoute>
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      );
+
+      expect(screen.getByText('Admin Content')).toBeInTheDocument();
+      expect(canAccessMock).toHaveBeenCalledTimes(1);
+      expect(canAccessMock).toHaveBeenCalledWith([ROLES.ADMIN, ROLES.AUTHOR_ADMIN]);
+      expect(hasPermissionSpy).not.toHaveBeenCalled();
+    });
+
+    test('redirects to /unauthorized without calling hasPermission separately when canAccess returns false', () => {
+      const canAccessMock = jest.fn().mockReturnValue(false);
+      const hasPermissionSpy = jest.spyOn(rolesModule, 'hasPermission');
+      // Even if tampered/stale user exists in localStorage, RoleRoute trusts canAccess() result alone
+      localStorage.setItem('admin_user', JSON.stringify({ id: 'a2', role: ROLES.SUPER_ADMIN }));
+
+      jest.spyOn(AuthContextModule, 'useAuth').mockReturnValue({
+        canAccess: canAccessMock,
+        user: { id: 'a2', role: ROLES.ADMIN },
+        role: ROLES.ADMIN
+      });
+
+      const UnauthorizedProbe = () => {
+        const loc = useLocation();
+        return (
+          <div>
+            <span>Unauthorized Page</span>
+            <span data-testid="nav-state">{loc.state ? JSON.stringify(loc.state) : 'none'}</span>
+          </div>
+        );
+      };
+
+      render(
+        <MemoryRouter initialEntries={['/super-admin']}>
+          <Routes>
+            <Route
+              path="/super-admin"
+              element={
+                <RoleRoute allowedRoles={[ROLES.SUPER_ADMIN]}>
+                  <div>Super Admin Content</div>
+                </RoleRoute>
+              }
+            />
+            <Route path="/unauthorized" element={<UnauthorizedProbe />} />
+          </Routes>
+        </MemoryRouter>
+      );
+
+      expect(screen.queryByText('Super Admin Content')).not.toBeInTheDocument();
+      expect(screen.getByText('Unauthorized Page')).toBeInTheDocument();
+      expect(screen.getByTestId('nav-state').textContent).toBe('none');
+      expect(canAccessMock).toHaveBeenCalledTimes(1);
+      expect(canAccessMock).toHaveBeenCalledWith([ROLES.SUPER_ADMIN]);
+      expect(hasPermissionSpy).not.toHaveBeenCalled();
+    });
+
+    test('Unauthorized page renders generic access-denied message without revealing role names or required roles', () => {
+      jest.spyOn(AuthContextModule, 'useAuth').mockReturnValue({
+        user: { id: 'a2', name: 'Jane Doe', email: 'jane@example.com', role: ROLES.ADMIN },
+        role: ROLES.ADMIN,
+        roleLabel: 'Administrator',
+        isSuperAdmin: false,
+        logout: jest.fn(),
+      });
+
+      render(
+        <MemoryRouter
+          initialEntries={[
+            {
+              pathname: '/unauthorized',
+              state: { attemptedRoles: ['super_admin'], userRole: 'admin' },
+            },
+          ]}
+        >
+          <Routes>
+            <Route path="/unauthorized" element={<Unauthorized />} />
+          </Routes>
+        </MemoryRouter>
+      );
+
+      expect(screen.getByText('Access Denied')).toBeInTheDocument();
+      expect(screen.getByText('You do not have permission to access this page.')).toBeInTheDocument();
+      expect(screen.queryByText(/Current Role:/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/Required Role:/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/SUPER ADMIN/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/Administrator/i)).not.toBeInTheDocument();
+    });
+
+    test('AuthProvider + RoleRoute evaluates hasPermission only once during route guard render', async () => {
+      const hasPermissionSpy = jest.spyOn(rolesModule, 'hasPermission');
+      const adminUser = { id: 'a3', name: 'Admin', role: ROLES.ADMIN, role_id: 2 };
+      sessionStorage.setItem('admin_session_user', JSON.stringify(adminUser));
+      sessionStorage.setItem('admin_session_expires_at', String(Date.now() + SESSION_TTL_MS));
+
+      render(
+        <AuthContextModule.AuthProvider>
+          <MemoryRouter initialEntries={['/admin']}>
+            <Routes>
+              <Route
+                path="/admin"
+                element={
+                  <RoleRoute allowedRoles={[ROLES.ADMIN]}>
+                    <div>Protected Admin View</div>
+                  </RoleRoute>
+                }
+              />
+            </Routes>
+          </MemoryRouter>
+        </AuthContextModule.AuthProvider>
+      );
+
+      expect(await screen.findByText('Protected Admin View')).toBeInTheDocument();
+      expect(hasPermissionSpy).toHaveBeenCalledTimes(1);
+      expect(hasPermissionSpy).toHaveBeenCalledWith(adminUser, [ROLES.ADMIN]);
     });
   });
 });

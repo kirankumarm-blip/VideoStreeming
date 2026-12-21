@@ -1,6 +1,7 @@
 import React from 'react';
-import { render, screen, act } from '@testing-library/react';
+import { render, screen, act, waitFor } from '@testing-library/react';
 import { AuthProvider, useAuth, normalizeRole, normalizePlan } from './AuthContext';
+import { api } from '../services/api';
 
 // Helper component that consumes useAuth
 const TestConsumer = () => {
@@ -169,7 +170,8 @@ describe('AuthContext and AuthProvider', () => {
     expect(storedUser.plan_name).toBe('premium');
   });
 
-  test('logout clears user, tokens and resets state to unauthenticated', () => {
+  test('logout awaits server logout, clears user and tokens, and resets state to unauthenticated', async () => {
+    const logoutSpy = jest.spyOn(api.auth, 'logout').mockResolvedValue({ success: true });
     render(
       <AuthProvider>
         <TestConsumer />
@@ -185,10 +187,14 @@ describe('AuthContext and AuthProvider', () => {
       screen.getByTestId('logout-btn').click();
     });
 
-    expect(screen.getByTestId('auth-status').textContent).toBe('unauthenticated');
+    await waitFor(() => {
+      expect(screen.getByTestId('auth-status').textContent).toBe('unauthenticated');
+    });
+    expect(logoutSpy).toHaveBeenCalled();
     expect(screen.getByTestId('user-name').textContent).toBe('no-user');
     expect(localStorage.getItem('accessToken')).toBeNull();
     expect(localStorage.getItem('user')).toBeNull();
+    logoutSpy.mockRestore();
   });
 
   test('setTheme updates theme reactively and persists to storage', () => {

@@ -11,6 +11,7 @@
     "@testing-library/jest-dom": "^6.9.1",
     "@testing-library/react": "^16.3.2",
     "@testing-library/user-event": "^13.5.0",
+    "@xlurn/shared": "file:../packages/shared",
     "libphonenumber-js": "^1.13.16",
     "react": "^19.2.7",
     "react-dom": "^19.2.7",
@@ -20,8 +21,11 @@
     "xlsx": "^0.18.5"
   },
   "scripts": {
+    "prestart": "node ../packages/shared/sync.js",
     "start": "react-scripts start",
+    "prebuild": "node ../packages/shared/sync.js",
     "build": "react-scripts build",
+    "pretest": "node ../packages/shared/sync.js",
     "test": "react-scripts test",
     "eject": "react-scripts eject",
     "predeploy": "npm run build",

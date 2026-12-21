@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation, Link } from 'react-router-dom';
 import { api, clearTokens, isValidToken } from '../services/api';
 import { useAuth } from '../context/AuthContext';
@@ -6,12 +6,13 @@ import Background3D from '../components/Background3D';
 import { useLanguage } from '../context/LanguageContext';
 import { validatePassword } from '../utils/passwordPolicy';
 import logoImg from '../assets/logo.png';
+import logger from '../utils/logger';
 
 // 6-Digit Pin Input Component
-const SixDigitOtpInput = ({ value, onChange, disabled }) => {
+export const SixDigitOtpInput = ({ value, onChange, disabled }) => {
   const inputRefs = React.useRef([]);
 
-  const digits = Array(6).fill('').map((_, i) => (value && value[i]) || '');
+  const digits = Array.from({ length: 6 }, (_, i) => (value && value[i]) || '');
 
   const handleChange = (e, index) => {
     const val = e.target.value.replace(/\D/g, '');
@@ -62,17 +63,21 @@ const SixDigitOtpInput = ({ value, onChange, disabled }) => {
 
   return (
     <div 
+      role="group"
+      aria-label="6-digit verification code"
       style={{ display: 'flex', gap: '8px', justifyContent: 'center', margin: '20px 0 28px' }}
       onPaste={handlePaste}
     >
-      {Array(6).fill(0).map((_, i) => (
+      {Array.from({ length: 6 }, (_, i) => (
         <input
-          key={i}
+          key={`otp-slot-${i + 1}`}
           ref={(el) => (inputRefs.current[i] = el)}
           type="text"
           inputMode="numeric"
           pattern="[0-9]*"
           maxLength="1"
+          autoComplete={i === 0 ? 'one-time-code' : 'off'}
+          aria-label={`OTP digit ${i + 1} of 6`}
           value={digits[i]}
           onChange={(e) => handleChange(e, i)}
           onKeyDown={(e) => handleKeyDown(e, i)}
@@ -113,7 +118,6 @@ const Login = ({ initialAuthMode }) => {
   // States for forgot password flow
   const [authMode, setAuthMode] = useState('login'); // 'login', 'forgot', 'reset', 'otp'
   const [forgotEmail, setForgotEmail] = useState('');
-  const [resetToken, setResetToken] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showNewPassword, setShowNewPassword] = useState(false);
@@ -228,7 +232,11 @@ const Login = ({ initialAuthMode }) => {
         sessionStorage.removeItem('rememberedPassword');
 
         setTempLoginData(res);
-        try { sessionStorage.setItem('tempLoginData', JSON.stringify(res)); } catch (e) {}
+        try {
+          sessionStorage.setItem('tempLoginData', JSON.stringify(res));
+        } catch (error) {
+          logger.warn('Failed to store temporary login data in sessionStorage:', error);
+        }
         setAuthMode('otp');
         setTimer(120);
         setTimerActive(true);
@@ -306,7 +314,11 @@ const Login = ({ initialAuthMode }) => {
       // Reject undefined, null, empty strings, whitespace-only values, literal "undefined" or "null"
       if (!isValidToken(finalAccessToken) || !isValidToken(finalRefreshToken)) {
         clearTokens();
-        try { sessionStorage.removeItem('tempLoginData'); } catch (e) {}
+        try {
+          sessionStorage.removeItem('tempLoginData');
+        } catch (error) {
+          logger.warn('Failed to clear temporary login data:', error);
+        }
         showError('Login failed: Authentication token was not received. Please try again.');
         setError('Login failed: Authentication token was not received. Please try again.');
         setLoading(false);
@@ -330,7 +342,11 @@ const Login = ({ initialAuthMode }) => {
 
       if (isAdmin) {
         clearTokens();
-        try { sessionStorage.removeItem('tempLoginData'); } catch (e) {}
+        try {
+          sessionStorage.removeItem('tempLoginData');
+        } catch (error) {
+          logger.warn('Failed to clear temporary login data during admin SSO redirect:', error);
+        }
         const adminUrl = `http://localhost:3000/VideoStreeming/admin/#/?sso_token=${encodeURIComponent(accessToken)}&sso_refresh_token=${encodeURIComponent(refreshToken)}&sso_email=${encodeURIComponent(userEmail)}&sso_name=${encodeURIComponent(name)}&sso_id=${encodeURIComponent(userId)}&sso_role=${encodeURIComponent(strRole)}`;
         showSuccess(`Welcome, ${name}! You are logged in as an Admin. Redirecting to the Admin Portal...`, () => {
           window.location.href = adminUrl;
@@ -359,7 +375,11 @@ const Login = ({ initialAuthMode }) => {
 
       // Save tokens and session via AuthProvider
       authLogin(finalUser, { accessToken, refreshToken, token: refreshToken });
-      try { sessionStorage.removeItem('tempLoginData'); } catch (e) {}
+      try {
+        sessionStorage.removeItem('tempLoginData');
+      } catch (error) {
+        logger.warn('Failed to remove temporary login data after login:', error);
+      }
       localStorage.removeItem('rememberedPassword');
       sessionStorage.removeItem('rememberedPassword');
       setSuccessMessage('');
@@ -440,10 +460,12 @@ const Login = ({ initialAuthMode }) => {
     }
   };
 
-  const handleResetSubmit = handleForgotSubmit;
-
   // Pre-fill email and password if remembered
   const [theme, setTheme] = useState(() => authTheme || localStorage.getItem('theme') || 'dark');
+  const authLoginRef = useRef(authLogin);
+  authLoginRef.current = authLogin;
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
 
   React.useEffect(() => {
     // Automatically purge legacy saved passwords from browser storage
@@ -468,8 +490,8 @@ const Login = ({ initialAuthMode }) => {
         role_id: 3,
         originalRole: 'USER'
       };
-      authLogin(finalUser, { accessToken: ssoToken, refreshToken: ssoRefreshToken, token: ssoRefreshToken });
-      navigate('/');
+      authLoginRef.current(finalUser, { accessToken: ssoToken, refreshToken: ssoRefreshToken, token: ssoRefreshToken });
+      navigateRef.current('/');
       return;
     }
 

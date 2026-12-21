@@ -232,6 +232,9 @@ const LiveWebcasts = ({ theme }) => {
     }
   };
 
+  const handleIncomingMessageRef = useRef(null);
+  handleIncomingMessageRef.current = handleIncomingMessage;
+
   // Cross-tab BroadcastChannel listener
   useEffect(() => {
     try {
@@ -239,14 +242,18 @@ const LiveWebcasts = ({ theme }) => {
         const bc = new BroadcastChannel('virtual_classroom_channel');
         broadcastChannelRef.current = bc;
         bc.onmessage = (event) => {
-          handleIncomingMessage(event.data);
+          handleIncomingMessageRef.current?.(event.data);
         };
       }
     } catch (e) {
       logger.warn('BroadcastChannel not supported in this browser:', e);
     }
     return () => {
-      try { broadcastChannelRef.current?.close(); } catch (e) {}
+      try {
+        broadcastChannelRef.current?.close();
+      } catch (error) {
+        logger.warn('Failed to close webcast BroadcastChannel:', error);
+      }
     };
   }, []);
 
@@ -335,13 +342,20 @@ const LiveWebcasts = ({ theme }) => {
     }
   };
 
+  const fetchClassesRef = useRef(null);
+  fetchClassesRef.current = fetchClasses;
+
   useEffect(() => {
-    fetchClasses();
+    fetchClassesRef.current?.();
   }, []);
+
+  const selectedClassId = selectedClass?.id;
+  const hostId = currentUser.id || 'admin-host';
+  const hostName = currentUser.name || 'Instructor';
 
   // WebSocket Connection (guarded against SecurityErrors on HTTPS)
   useEffect(() => {
-    if (!selectedClass) return;
+    if (!selectedClassId) return;
 
     const isHttps = window.location.protocol === 'https:';
     // Do not attempt unencrypted ws:// on https page to prevent Mixed Content security error
@@ -357,10 +371,10 @@ const LiveWebcasts = ({ theme }) => {
       ws.onopen = () => {
         sendSocketMessage({
           type: 'JOIN_LIVE_CLASS',
-          classId: selectedClass.id,
+          classId: selectedClassId,
           user: {
-            id: currentUser.id || 'admin-host',
-            name: currentUser.name || 'Instructor',
+            id: hostId,
+            name: hostName,
             role: 'instructor',
             avatar: '👨‍🏫'
           }
@@ -370,21 +384,21 @@ const LiveWebcasts = ({ theme }) => {
       ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(event.data);
-          handleIncomingMessage(msg);
+          handleIncomingMessageRef.current?.(msg);
         } catch (err) {
           console.error('WS parse error', err);
         }
       };
 
       return () => {
-        if (ws.readyState === WebSocket.OPEN) {
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
           ws.close();
         }
       };
     } catch (wsErr) {
       logger.warn('WebSocket could not be established:', wsErr);
     }
-  }, [selectedClass?.id]);
+  }, [selectedClassId, hostId, hostName]);
 
   useEffect(() => {
     if (chatEndRef.current && typeof chatEndRef.current.scrollIntoView === 'function') {
@@ -439,7 +453,11 @@ const LiveWebcasts = ({ theme }) => {
 
     try {
       if (peerConnectionsRef.current.has(studentId)) {
-        try { peerConnectionsRef.current.get(studentId).close(); } catch (e) {}
+        try {
+          peerConnectionsRef.current.get(studentId).close();
+        } catch (error) {
+          logger.warn('Failed to close existing student WebRTC peer connection:', error);
+        }
       }
 
       const pc = new RTCPeerConnection({

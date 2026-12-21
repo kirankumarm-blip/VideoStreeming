@@ -1,0 +1,11 @@
+{
+  "name": "@xlurn/shared",
+  "version": "1.0.0",
+  "description": "Shared canonical role definitions and RBAC helpers for XLURN portals",
+  "private": true,
+  "main": "roles.js",
+  "exports": {
+    "./roles": "./roles.js",
+    "./package.json": "./package.json"
+  }
+}

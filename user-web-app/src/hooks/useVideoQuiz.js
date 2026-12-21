@@ -1,58 +1,44 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { api } from '../services/api';
+import logger from '../utils/logger';
 
-export const getFallbackQuestions = (quizTitle, chapId) => {
-  const titleLower = (quizTitle || '').toLowerCase();
-  if (String(chapId) === '1' || titleLower.includes('data types') || titleLower.includes('type script')) {
-    return [
-      {
-        id: 1,
-        question: "What is TypeScript?",
-        options: ["A typed superset of JavaScript", "A relational database engine", "A CSS preprocessor framework", "A web server runtime"],
-        correctAnswer: 0
-      },
-      {
-        id: 2,
-        question: "Which of the following is a primitive data type in TypeScript?",
-        options: ["string", "Array", "Object", "Function"],
-        correctAnswer: 0
-      },
-      {
-        id: 3,
-        question: "What keyword is used to declare a variable with an explicit type?",
-        options: ["const name: string", "var name = string", "type name = string", "dim name as string"],
-        correctAnswer: 0
-      }
-    ];
-  } else {
-    return [
-      {
-        id: 1,
-        question: "What method is used to add an element to the end of an Array?",
-        options: ["push()", "pop()", "shift()", "unshift()"],
-        correctAnswer: 0
-      },
-      {
-        id: 2,
-        question: "How do you access the first element of an array 'arr'?",
-        options: ["arr[0]", "arr[1]", "arr.first()", "arr.get(0)"],
-        correctAnswer: 0
-      },
-      {
-        id: 3,
-        question: "What does Array.prototype.length return?",
-        options: ["Total number of elements", "Memory size in bytes", "Array index limit", "Last element value"],
-        correctAnswer: 0
-      }
-    ];
-  }
-};
+export const QUIZ_UNAVAILABLE_MESSAGE = 'Quiz unavailable. Please try again.';
 
 export const findQuizForChapter = (chapId, courseObj) => {
   if (!courseObj) {
-    return { id: chapId || 1, title: `Chapter Quiz`, chapter_id: chapId || 1 };
+    return null;
   }
-  
+
+  // 1. Check for exact chapter match inside courseObj.quizzes array
+  if (Array.isArray(courseObj.quizzes) && courseObj.quizzes.length > 0) {
+    const chapterMatch = courseObj.quizzes.find(
+      (q) =>
+        q &&
+        String(q.chapter_id || q.chapterId || q.chapter || '') === String(chapId)
+    );
+    if (chapterMatch) return chapterMatch;
+  }
+
+  // 2. Check nested chapters[].quiz / quizzes / quiz_id
+  if (Array.isArray(courseObj.chapters) && courseObj.chapters.length > 0) {
+    for (let i = 0; i < courseObj.chapters.length; i++) {
+      const chap = courseObj.chapters[i];
+      const cId = chap.id || chap.chapter_id || chap.chapterId;
+      if (String(cId) === String(chapId) || (courseObj.chapters.length === 1 && !cId)) {
+        if (chap.quiz && typeof chap.quiz === 'object') return chap.quiz;
+        if (Array.isArray(chap.quizzes) && chap.quizzes.length > 0) return chap.quizzes[0];
+        if (chap.quiz_id || chap.quizId) {
+          return {
+            id: chap.quiz_id || chap.quizId,
+            chapter_id: chapId || cId,
+            title: chap.title || `Chapter Quiz`
+          };
+        }
+      }
+    }
+  }
+
+  // 3. Check explicit single course-level quiz fields
   if (courseObj.quiz && typeof courseObj.quiz === 'object') return courseObj.quiz;
 
   if (courseObj.quizzes && !Array.isArray(courseObj.quizzes) && typeof courseObj.quizzes === 'object') {
@@ -60,44 +46,30 @@ export const findQuizForChapter = (chapId, courseObj) => {
   }
 
   if (Array.isArray(courseObj.quizzes) && courseObj.quizzes.length > 0) {
-    const found = courseObj.quizzes.find(q => 
-      q && (
-        String(q.chapter_id || q.chapterId || q.chapter || '') === String(chapId) ||
-        String(q.course_id || q.courseId || '') === String(courseObj.id || courseObj.course_id || '')
-      )
-    );
-    if (found) return found;
-
-    if (courseObj.quizzes.length === 1) {
-      return courseObj.quizzes[0];
-    }
-  }
-
-  if (Array.isArray(courseObj.chapters) && courseObj.chapters.length > 0) {
-    for (let i = 0; i < courseObj.chapters.length; i++) {
-      const chap = courseObj.chapters[i];
-      const cId = chap.id || chap.chapter_id || chap.chapterId;
-      if (String(cId) === String(chapId) || courseObj.chapters.length === 1) {
-        if (chap.quiz) return chap.quiz;
-        if (Array.isArray(chap.quizzes) && chap.quizzes.length > 0) return chap.quizzes[0];
-        if (chap.quiz_id || chap.quizId) return { id: chap.quiz_id || chap.quizId, title: chap.title || `Chapter Quiz` };
+    // Only match a course-level quiz that isn't bound to a different chapter
+    const courseLevelMatch = courseObj.quizzes.find((q) => {
+      if (!q) return false;
+      const qChapId = q.chapter_id || q.chapterId || q.chapter;
+      if (qChapId !== undefined && qChapId !== null && qChapId !== '') {
+        return String(qChapId) === String(chapId);
       }
-    }
+      return (
+        String(q.course_id || q.courseId || '') ===
+        String(courseObj.id || courseObj.course_id || '')
+      );
+    });
+    if (courseLevelMatch) return courseLevelMatch;
   }
 
-  if (Array.isArray(courseObj.quizzes) && courseObj.quizzes.length > 0) {
-    let idx = parseInt(chapId, 10) - 1;
-    if (isNaN(idx) || idx < 0 || idx >= courseObj.quizzes.length) {
-      idx = 0;
-    }
-    return courseObj.quizzes[idx];
+  if (courseObj.quiz_id || courseObj.quizId) {
+    return {
+      id: courseObj.quiz_id || courseObj.quizId,
+      chapter_id: chapId || 1,
+      title: `Chapter Quiz`
+    };
   }
 
-  return {
-    id: courseObj.quiz_id || courseObj.quizId || chapId || 1,
-    chapter_id: chapId || 1,
-    title: `Chapter Quiz`
-  };
+  return null;
 };
 
 export const extractQuizFromResponse = (res, quizInfo, chapId) => {
@@ -132,14 +104,6 @@ export const extractQuizFromResponse = (res, quizInfo, chapId) => {
     }
   }
 
-  if (questions.length === 0 && Array.isArray(quizInfo?.questions) && quizInfo.questions.length > 0) {
-    questions = quizInfo.questions;
-  }
-
-  if (questions.length === 0) {
-    questions = getFallbackQuestions(title, chapId);
-  }
-
   return {
     questions,
     title,
@@ -172,6 +136,9 @@ export const useVideoQuiz = ({
     questions: [],
     currentIdx: 0,
     userAnswers: {},
+    loading: false,
+    error: null,
+    isRetake: false,
     isSubmitting: false,
     completed: false,
     results: null
@@ -180,6 +147,8 @@ export const useVideoQuiz = ({
   const [earnedCertificate, setEarnedCertificate] = useState(null);
 
   const autoRetakeHandledRef = useRef(false);
+  const onNavigateToNextLessonRef = useRef(onNavigateToNextLesson);
+  onNavigateToNextLessonRef.current = onNavigateToNextLesson;
 
   const triggerQuizForChapter = useCallback(async (chapId, cId, courseObj, isRetake = false) => {
     const effectiveCourse = courseObj || activeCourse || locationState?.course;
@@ -203,16 +172,33 @@ export const useVideoQuiz = ({
       }
     }
 
-    let quizInfo = findQuizForChapter(chapId, effectiveCourse);
+    const quizInfo = findQuizForChapter(chapId, effectiveCourse);
     if (!quizInfo) {
-      quizInfo = {
-        id: effectiveCourse?.quiz_id || effectiveCourse?.quizId || chapId || 1,
-        title: `Chapter Quiz`,
-        chapter_id: chapId
-      };
+      if (typeof onNavigateToNextLessonRef.current === 'function') {
+        onNavigateToNextLessonRef.current(chapId);
+      }
+      return;
     }
 
     const resolvedCourseId = cId || effectiveCourse?.id || effectiveCourse?.course_id || locationState?.courseId || videoId || 1;
+    const baseTitle = quizInfo.title || `Chapter ${chapId} Quiz`;
+
+    setQuizModal({
+      show: true,
+      title: baseTitle,
+      quizId: quizInfo.id || quizInfo.quiz_id || chapId,
+      chapterId: chapId,
+      courseId: resolvedCourseId,
+      questions: [],
+      currentIdx: 0,
+      userAnswers: {},
+      loading: true,
+      error: null,
+      isRetake: Boolean(isRetake),
+      isSubmitting: false,
+      completed: false,
+      results: null
+    });
 
     try {
       const res = await api.dashboard.getUser('getQuizDetails', {
@@ -224,6 +210,7 @@ export const useVideoQuiz = ({
       });
 
       const { questions, title, quizId } = extractQuizFromResponse(res, quizInfo, chapId);
+      const validQuestions = Array.isArray(questions) ? questions : [];
 
       setQuizModal({
         show: true,
@@ -231,28 +218,30 @@ export const useVideoQuiz = ({
         quizId,
         chapterId: chapId,
         courseId: resolvedCourseId,
-        questions,
+        questions: validQuestions,
         currentIdx: 0,
         userAnswers: {},
+        loading: false,
+        error: validQuestions.length === 0 ? QUIZ_UNAVAILABLE_MESSAGE : null,
+        isRetake: Boolean(isRetake),
         isSubmitting: false,
         completed: false,
         results: null
       });
     } catch (err) {
-      console.error("Failed to fetch quiz details via API, using fallback", err);
-      const fallbackQs = (Array.isArray(quizInfo.questions) && quizInfo.questions.length > 0)
-        ? quizInfo.questions
-        : getFallbackQuestions(quizInfo.title || `Chapter ${chapId} Quiz`, chapId);
-
+      logger.error('Failed to fetch quiz details via API:', err);
       setQuizModal({
         show: true,
-        title: quizInfo.title || `Chapter ${chapId} Quiz`,
-        quizId: quizInfo.id || chapId,
+        title: baseTitle,
+        quizId: quizInfo.id || quizInfo.quiz_id || chapId,
         chapterId: chapId,
         courseId: resolvedCourseId,
-        questions: fallbackQs,
+        questions: [],
         currentIdx: 0,
         userAnswers: {},
+        loading: false,
+        error: QUIZ_UNAVAILABLE_MESSAGE,
+        isRetake: Boolean(isRetake),
         isSubmitting: false,
         completed: false,
         results: null
@@ -330,6 +319,9 @@ export const useVideoQuiz = ({
       questions: [],
       currentIdx: 0,
       userAnswers: {},
+      loading: false,
+      error: null,
+      isRetake: false,
       isSubmitting: false,
       completed: false,
       results: null
@@ -341,15 +333,30 @@ export const useVideoQuiz = ({
   }, [quizModal.completed, quizModal.chapterId, onNavigateToNextLesson]);
 
   const handleRetakeQuiz = useCallback(() => {
+    if (!Array.isArray(quizModal.questions) || quizModal.questions.length === 0) {
+      return;
+    }
     setQuizModal(prev => ({
       ...prev,
       completed: false,
       currentIdx: 0,
       userAnswers: {}
     }));
-  }, []);
+  }, [quizModal.questions]);
+
+  const handleRetryQuiz = useCallback(() => {
+    const chapId = quizModal.chapterId;
+    const cId = quizModal.courseId;
+    if (!chapId) return;
+    triggerQuizForChapter(chapId, cId, activeCourse, true);
+  }, [quizModal.chapterId, quizModal.courseId, activeCourse, triggerQuizForChapter]);
 
   const handleSubmitQuiz = useCallback(async () => {
+    if (!Array.isArray(quizModal.questions) || quizModal.questions.length === 0 || quizModal.error) {
+      logger.warn('Blocked quiz submission: no server quiz questions available.');
+      return;
+    }
+
     setQuizModal(prev => ({ ...prev, isSubmitting: true }));
 
     const answersPayload = quizModal.questions.map(q => {
@@ -429,7 +436,22 @@ export const useVideoQuiz = ({
     try {
       apiRes = await api.dashboard.getUser('submitQuiz', payload);
     } catch (err) {
-      console.error("Quiz submission API error", err);
+      logger.error('Quiz submission API error:', err);
+      setQuizModal(prev => ({
+        ...prev,
+        isSubmitting: false,
+        error: 'Unable to submit quiz. Please try again.'
+      }));
+      return;
+    }
+
+    if (!apiRes) {
+      setQuizModal(prev => ({
+        ...prev,
+        isSubmitting: false,
+        error: 'Unable to submit quiz. Please try again.'
+      }));
+      return;
     }
 
     const resData = Array.isArray(apiRes) && apiRes.length > 0
@@ -557,6 +579,7 @@ export const useVideoQuiz = ({
     handleNextQuizQuestion,
     handleCloseQuizModal,
     handleRetakeQuiz,
+    handleRetryQuiz,
     handleSubmitQuiz
   };
 };

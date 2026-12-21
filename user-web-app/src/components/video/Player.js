@@ -1,8 +1,10 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import { useLanguage } from '../../context/LanguageContext';
 import PremiumSelect from '../PremiumSelect';
 import logoImg from '../../assets/logo.png';
-import { SUPPORTED_SUBTITLE_LANGUAGES, formatTime } from '../../hooks/useVideoPlayer';
+import { formatTime } from '../../hooks/useVideoPlayer';
+import logger from '../../utils/logger';
+import MediaUnavailable from './MediaUnavailable';
 
 const Player = ({
   playerContainerRef,
@@ -22,10 +24,9 @@ const Player = ({
   showCcMenu,
   ccMenuRef,
   activeCue,
-  availableLanguages = SUPPORTED_SUBTITLE_LANGUAGES,
+  availableLanguages = [],
   multilingualData,
   fetchedVttTranscripts,
-  generateTranscriptForVideo,
   video,
   // Handlers
   handlePlayPause,
@@ -53,9 +54,31 @@ const Player = ({
   setShowStudyRoomDrawer,
   studyRoomMembers = [],
   studySyncBanner,
-  userEmail
+  userEmail,
+  onRetryMedia
 }) => {
   const { t } = useLanguage();
+  const [mediaError, setMediaError] = useState(false);
+
+  useEffect(() => {
+    setMediaError(false);
+  }, [srcUrl]);
+
+  if (!srcUrl || mediaError) {
+    return (
+      <MediaUnavailable
+        title={video?.title}
+        onRetry={
+          onRetryMedia
+            ? () => {
+                setMediaError(false);
+                onRetryMedia();
+              }
+            : undefined
+        }
+      />
+    );
+  }
 
   return (
     <div 
@@ -64,6 +87,7 @@ const Player = ({
       style={{ position: 'relative', overflow: 'hidden' }}
     >
       <video
+        data-testid="lesson-video-player"
         ref={videoRef}
         src={srcUrl}
         className="video-player-element"
@@ -72,6 +96,10 @@ const Player = ({
         onPlay={handlePlay}
         onPause={handlePause}
         onEnded={handleVideoEnded}
+        onError={(e) => {
+          logger.error('Video media playback error:', e);
+          setMediaError(true);
+        }}
         onClick={handlePlayPause}
         onContextMenu={(e) => e.preventDefault()}
         controls={false}
@@ -449,7 +477,11 @@ const Player = ({
               </div>
 
               {/* Supported Language Options */}
-              {availableLanguages.map(lang => {
+              {availableLanguages.length === 0 ? (
+                <div style={{ padding: '8px 12px', fontSize: '12px', color: 'rgba(255,255,255,0.65)' }}>
+                  {t('watch.noSubtitles', 'No subtitles available')}
+                </div>
+              ) : availableLanguages.map(lang => {
                 const isSelected = subtitlesEnabled && subtitleLang === lang.code;
                 return (
                   <div
@@ -462,7 +494,7 @@ const Player = ({
                         const cur = videoRef.current.currentTime;
                         const cues = (multilingualData.transcripts?.[lang.code] || []).length > 0
                           ? multilingualData.transcripts[lang.code]
-                          : (fetchedVttTranscripts?.[lang.code] || (generateTranscriptForVideo ? generateTranscriptForVideo(video, lang.code, duration || 180) : []));
+                          : (fetchedVttTranscripts?.[lang.code] || []);
                         const match = cues.find(c => cur >= c.start && cur < c.end);
                         setActiveCue && setActiveCue(match || null);
                       }

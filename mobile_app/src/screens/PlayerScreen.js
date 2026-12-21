@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { StyleSheet, View, Text, TouchableOpacity, ActivityIndicator, Alert, Dimensions, Platform, Linking } from 'react-native';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { StyleSheet, View, Text, TouchableOpacity, ActivityIndicator, Alert, Dimensions, ScrollView, Linking } from 'react-native';
 import Video from 'react-native-video';
 import { api } from '../services/api';
 import { useLanguage } from '../context/LanguageContext';
@@ -55,32 +55,13 @@ export default function PlayerScreen({ route, navigation }) {
     durationRef.current = duration;
   }, [duration]);
 
-  // Load video details
-  useEffect(() => {
-    loadVideoDetails();
-  }, [videoId]);
+  const formatTime = (timeInSeconds) => {
+    const mins = Math.floor(timeInSeconds / 60);
+    const secs = Math.floor(timeInSeconds % 60);
+    return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
+  };
 
-  // Track watchTime increment every second
-  useEffect(() => {
-    let timer = null;
-    if (isPlaying) {
-      timer = setInterval(() => {
-        trackingDataRef.current.watchTime += 1;
-      }, 1000);
-    }
-    return () => {
-      if (timer) clearInterval(timer);
-    };
-  }, [isPlaying]);
-
-  // Cleanup/unmount watch tracking hook
-  useEffect(() => {
-    return () => {
-      saveProgressOnExit();
-    };
-  }, []);
-
-  const loadVideoDetails = async () => {
+  const loadVideoDetails = useCallback(async () => {
     setLoading(true);
     try {
       // Fetch details from UserDashboard endpoint
@@ -103,22 +84,18 @@ export default function PlayerScreen({ route, navigation }) {
     } finally {
       setLoading(false);
     }
-  };
+  }, [videoId]);
 
-  const formatTime = (timeInSeconds) => {
-    const mins = Math.floor(timeInSeconds / 60);
-    const secs = Math.floor(timeInSeconds % 60);
-    return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
-  };
-
-  const saveProgressOnExit = async () => {
+  const saveProgressOnExit = useCallback(async () => {
     const id = idRef.current;
     const currentVideo = videoRefData.current;
     const pos = Math.round(currentTimeRef.current);
     const dur = Math.round(durationRef.current || 300);
     const watchSecs = trackingDataRef.current.watchTime;
 
-    if (!id || pos <= 0) return;
+    if (!id || pos <= 0) {
+      return;
+    }
 
     const title = currentVideo?.title || 'Video';
     const rawThumb = currentVideo?.thumbnail || currentVideo?.thumbnailUrl || currentVideo?.thumbnail_url || '';
@@ -134,7 +111,7 @@ export default function PlayerScreen({ route, navigation }) {
           video_url: rawVideoUrl
         });
       } catch (err) {
-        console.error("Failed to save watchHistory", err);
+        console.error('Failed to save watchHistory', err);
       }
     }
 
@@ -158,10 +135,37 @@ export default function PlayerScreen({ route, navigation }) {
           video_url: rawVideoUrl
         });
       } catch (err) {
-        console.error("Failed to save watchsession", err);
+        console.error('Failed to save watchsession', err);
       }
     }
-  };
+  }, []);
+
+  // Load video details
+  useEffect(() => {
+    loadVideoDetails();
+  }, [loadVideoDetails]);
+
+  // Track watchTime increment every second
+  useEffect(() => {
+    let timer = null;
+    if (isPlaying) {
+      timer = setInterval(() => {
+        trackingDataRef.current.watchTime += 1;
+      }, 1000);
+    }
+    return () => {
+      if (timer) {
+        clearInterval(timer);
+      }
+    };
+  }, [isPlaying]);
+
+  // Cleanup/unmount watch tracking hook
+  useEffect(() => {
+    return () => {
+      saveProgressOnExit();
+    };
+  }, [saveProgressOnExit]);
 
   const handleVideoCompleted = async () => {
     setIsPlaying(false);

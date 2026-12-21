@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { HashRouter as Router, Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import React, { useState, useEffect, useRef } from 'react';
+import { HashRouter as Router, Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import Navigation from './components/Navigation';
 import SuperAdminDashboard from './pages/SuperAdminDashboard';
 import AdminDashboard from './pages/AdminDashboard';
@@ -7,7 +7,13 @@ import Profile from './pages/Profile';
 import Login from './pages/Login';
 import LiveWebcasts from './pages/LiveWebcasts';
 import Unauthorized from './pages/Unauthorized';
-import { getCurrentUser, getAccessToken, getRefreshToken, clearTokens, isValidToken, isSessionExpired, setSessionData, verifySession, api } from './services/api';
+import {
+  isSessionExpired,
+  setSessionData,
+  onAuthExpired,
+  parseActivityTimestamp,
+  SESSION_TTL_MS
+} from './services/api';
 import { LanguageProvider } from './context/LanguageContext';
 import { ThemeCustomizerProvider, useThemeCustomizer } from './context/ThemeCustomizerContext';
 import { AuthProvider, useAuth } from './context/AuthContext';
@@ -16,7 +22,8 @@ import { ROLES } from './constants/roles';
 import ProtectedRoute from './components/auth/ProtectedRoute';
 import RoleRoute from './components/auth/RoleRoute';
 import { ThemeCustomizerDrawer, ScreenIdChip } from './components/AppearanceCustomizer';
-import { validateApiConfiguration } from './utils/apiUrl';
+import { validateApiConfiguration, getApiConfigurationError } from './utils/apiUrl';
+import logger from './utils/logger';
 
 // Clean up any legacy insecure storage keys on startup
 try {
@@ -24,22 +31,28 @@ try {
   localStorage.removeItem('serverUrl');
   localStorage.removeItem('rememberedPassword');
   sessionStorage.removeItem('rememberedPassword');
-} catch (e) {}
+} catch (error) {
+  logger.error('Failed to clean up startup browser storage:', error);
+}
 
 // Validate API configuration on application startup
 try {
   validateApiConfiguration();
 } catch (e) {
-  console.error('API configuration validation failed:', e.message);
+  logger.error('API configuration validation failed:', e.message);
 }
+
+const extractSsoQueryString = (hashVal, searchVal) => {
+  if (hashVal.includes('?')) return hashVal.split('?')[1];
+  return searchVal ? searchVal.substring(1) : '';
+};
 
 // Check for cross-portal SSO token handoff (e.g. redirected from User Portal)
 try {
   const hash = window.location.hash || '';
-  const queryPart = hash.includes('?') ? hash.split('?')[1] : (window.location.search ? window.location.search.substring(1) : '');
+  const queryPart = extractSsoQueryString(hash, window.location.search);
   const ssoParams = new URLSearchParams(queryPart);
   const ssoToken = ssoParams.get('sso_token');
-  const ssoRefreshToken = ssoParams.get('sso_refresh_token') || ssoToken;
   const ssoRole = ssoParams.get('sso_role');
   if (ssoToken && ssoRole && ssoRole !== 'user') {
     const ssoEmail = ssoParams.get('sso_email') || '';
@@ -54,7 +67,7 @@ try {
       role_id: isSuper ? 1 : 2,
       originalRole: ssoRole
     };
-    setSessionData(ssoUser, Date.now() + 60 * 60 * 1000);
+    setSessionData(ssoUser, Date.now() + SESSION_TTL_MS);
     localStorage.setItem('lastUserActivity', Date.now().toString());
     const targetHash = isSuper ? '#/super-admin' : '#/admin';
     window.history.replaceState(null, '', window.location.pathname + targetHash);
@@ -136,43 +149,96 @@ class ErrorBoundary extends React.Component {
   }
 }
 
-// Sub-component to manage navigation rendering based on route
-const AppLayout = ({ theme, setTheme }) => {
+export const AuthExpiredRedirectHandler = ({ isAuthPage = false }) => {
   const location = useLocation();
-  const { user, isAuthenticated, isSuperAdmin, isAdmin, isAuthorAdmin, logout } = useAuth();
+  const navigate = useNavigate();
+  const { syncAuth } = useAuth();
+  const isRedirectingRef = useRef(false);
+
+  useEffect(() => {
+    if (!isAuthPage && location.pathname !== '/login') {
+      isRedirectingRef.current = false;
+    }
+  }, [isAuthPage, location.pathname]);
+
+  useEffect(() => {
+    return onAuthExpired((error) => {
+      if (error?.code === 'AUTH_EXPIRED') {
+        if (isAuthPage || location.pathname === '/login' || isRedirectingRef.current) {
+          return;
+        }
+        isRedirectingRef.current = true;
+        try {
+          sessionStorage.setItem('sessionExpired', 'true');
+        } catch (storageErr) {
+          logger.warn('Failed to flag sessionExpired in storage:', storageErr);
+        }
+        if (typeof syncAuth === 'function') {
+          syncAuth();
+        }
+        navigate(error.redirect || '/login', { replace: true });
+      }
+    });
+  }, [isAuthPage, location.pathname, navigate, syncAuth]);
+
+  return null;
+};
+
+// Sub-component to manage navigation rendering based on route
+export const AppLayout = ({ theme, setTheme }) => {
+  const location = useLocation();
+  const { user, isAuthenticated, isLoading, isSuperAdmin, isAdmin, isAuthorAdmin, logout } = useAuth();
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   
   // Hide global navigation on Login / Signup screens
   const isAuthPage = location.pathname === '/login' || location.pathname === '/signup';
 
+  const activeUserKey = user?.id || user?.email || '';
+
   // 1 hour inactivity auto-logout listener with Cross-Tab Sync
   useEffect(() => {
     if (!isAuthenticated || isAuthPage) return;
 
-    const INACTIVITY_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour in milliseconds
+    const INACTIVITY_TIMEOUT_MS = SESSION_TTL_MS;
+    const ACTIVITY_SYNC_INTERVAL_MS = 30 * 1000; // Limit cross-tab localStorage sync to once every 30s
     let timeoutId = null;
+    let lastStorageWrite = 0;
 
-    const checkAndPerformAutoLogout = () => {
+    const checkAndPerformAutoLogout = async () => {
       if (isSessionExpired()) {
         sessionStorage.setItem('inactivityLoggedOut', 'true');
-        logout();
+        await logout();
         return;
       }
-      const lastActivity = parseInt(localStorage.getItem('lastUserActivity') || '0', 10);
-      const timeSinceLastActivity = Date.now() - lastActivity;
+      const now = Date.now();
+      const rawLastActivity = localStorage.getItem('lastUserActivity');
+      const lastActivity = parseActivityTimestamp(rawLastActivity, { now });
+      if (lastActivity === null) {
+        sessionStorage.setItem('inactivityLoggedOut', 'true');
+        await logout();
+        return;
+      }
+      const timeSinceLastActivity = Math.max(0, now - lastActivity);
 
       if (timeSinceLastActivity >= INACTIVITY_TIMEOUT_MS) {
         sessionStorage.setItem('inactivityLoggedOut', 'true');
-        logout();
+        await logout();
       } else {
-        const remainingTime = INACTIVITY_TIMEOUT_MS - timeSinceLastActivity;
+        const remainingTime = Math.min(INACTIVITY_TIMEOUT_MS, INACTIVITY_TIMEOUT_MS - timeSinceLastActivity);
         timeoutId = setTimeout(checkAndPerformAutoLogout, remainingTime);
       }
     };
 
     const resetTimer = () => {
       const now = Date.now();
-      localStorage.setItem('lastUserActivity', now.toString());
+      if (now - lastStorageWrite >= ACTIVITY_SYNC_INTERVAL_MS) {
+        try {
+          localStorage.setItem('lastUserActivity', now.toString());
+          lastStorageWrite = now;
+        } catch (error) {
+          logger.warn('Failed to update lastUserActivity in localStorage:', error);
+        }
+      }
 
       if (timeoutId) clearTimeout(timeoutId);
       timeoutId = setTimeout(checkAndPerformAutoLogout, INACTIVITY_TIMEOUT_MS);
@@ -181,12 +247,25 @@ const AppLayout = ({ theme, setTheme }) => {
     const handleStorageChange = (e) => {
       if (e.key === 'lastUserActivity') {
         if (timeoutId) clearTimeout(timeoutId);
-        const lastActivity = parseInt(e.newValue || '0', 10);
-        const remainingTime = INACTIVITY_TIMEOUT_MS - (Date.now() - lastActivity);
+        if (e.newValue === null) {
+          void checkAndPerformAutoLogout();
+          return;
+        }
+        const now = Date.now();
+        const lastActivity = parseActivityTimestamp(e.newValue, { now });
+        if (lastActivity === null) {
+          void checkAndPerformAutoLogout();
+          return;
+        }
+        if (lastActivity > lastStorageWrite) {
+          lastStorageWrite = lastActivity;
+        }
+        const elapsed = Math.max(0, now - lastActivity);
+        const remainingTime = Math.min(INACTIVITY_TIMEOUT_MS, INACTIVITY_TIMEOUT_MS - elapsed);
         if (remainingTime > 0) {
           timeoutId = setTimeout(checkAndPerformAutoLogout, remainingTime);
         } else {
-          checkAndPerformAutoLogout();
+          void checkAndPerformAutoLogout();
         }
       }
     };
@@ -204,6 +283,19 @@ const AppLayout = ({ theme, setTheme }) => {
 
     window.addEventListener('storage', handleStorageChange);
     activityEvents.forEach(event => window.addEventListener(event, handleUserActivity));
+
+    const rawInitialActivity = localStorage.getItem('lastUserActivity');
+    if (rawInitialActivity !== null) {
+      const now = Date.now();
+      const initialLastActivity = parseActivityTimestamp(rawInitialActivity, { now });
+      if (initialLastActivity === null || now - initialLastActivity >= INACTIVITY_TIMEOUT_MS) {
+        void checkAndPerformAutoLogout();
+        return undefined;
+      }
+      if (now - initialLastActivity < ACTIVITY_SYNC_INTERVAL_MS) {
+        lastStorageWrite = initialLastActivity;
+      }
+    }
     resetTimer();
 
     return () => {
@@ -211,7 +303,7 @@ const AppLayout = ({ theme, setTheme }) => {
       window.removeEventListener('storage', handleStorageChange);
       activityEvents.forEach(event => window.removeEventListener(event, handleUserActivity));
     };
-  }, [user?.id || user?.email, isAuthPage, isAuthenticated, logout]);
+  }, [activeUserKey, isAuthPage, isAuthenticated, logout]);
 
   const toggleSidebar = () => {
     setIsSidebarOpen(prev => !prev);
@@ -221,8 +313,15 @@ const AppLayout = ({ theme, setTheme }) => {
     setIsSidebarOpen(false);
   }, [location.pathname]);
 
+  const contentPadding = !isAuthPage && !(isAdmin || isSuperAdmin || isAuthorAdmin) ? '40px' : '0';
+  const renderLoginRoute = () => {
+    if (isLoading) return null;
+    return isAuthenticated ? <Navigate to="/" replace /> : <Login />;
+  };
+
   return (
     <div style={{ height: '100vh', display: 'flex', flexDirection: 'column', background: 'var(--bg-primary)', width: '100%', maxWidth: '100vw', overflow: 'hidden' }}>
+      <AuthExpiredRedirectHandler isAuthPage={isAuthPage} />
       {!isAuthPage && isAuthenticated && (
         <Navigation 
           toggleSidebar={toggleSidebar} 
@@ -233,7 +332,7 @@ const AppLayout = ({ theme, setTheme }) => {
       <div style={{ flex: 1, display: 'flex', position: 'relative', height: 'calc(100vh - 60px)', overflow: 'hidden' }}>
         <div style={{ 
           flex: 1, 
-          padding: !isAuthPage ? ((isAdmin || isSuperAdmin || isAuthorAdmin) ? '0' : '40px') : '0',
+          padding: contentPadding,
           position: 'relative',
           minWidth: 0,
           height: '100%',
@@ -241,7 +340,7 @@ const AppLayout = ({ theme, setTheme }) => {
         }}>
           <Routes>
           {/* Public Authentication routes */}
-          <Route path="/login" element={isAuthenticated ? <Navigate to="/" replace /> : <Login />} />
+          <Route path="/login" element={renderLoginRoute()} />
 
           {/* Protected routes - Authenticated users only */}
           <Route path="/profile" element={
@@ -322,6 +421,39 @@ const AppContent = () => {
   const { settings, updateSetting } = useThemeCustomizer();
   const theme = settings?.mode || 'dark';
   const setTheme = (nextMode) => updateSetting('mode', nextMode);
+  const apiConfigError = getApiConfigurationError();
+
+  if (apiConfigError) {
+    return (
+      <div
+        role="alert"
+        data-testid="api-config-error"
+        style={{
+          minHeight: '100vh',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: '24px',
+          background: 'var(--bg-primary, #0f172a)',
+          color: 'var(--text-primary, #f8fafc)',
+        }}
+      >
+        <div
+          style={{
+            maxWidth: '520px',
+            padding: '28px',
+            borderRadius: '14px',
+            border: '1px solid rgba(239, 68, 68, 0.45)',
+            background: 'rgba(239, 68, 68, 0.08)',
+            textAlign: 'center',
+          }}
+        >
+          <h2 style={{ margin: '0 0 10px 0', color: '#f87171' }}>API Configuration Error</h2>
+          <p style={{ margin: 0, lineHeight: 1.6, fontSize: '14px' }}>{apiConfigError}</p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <Router>

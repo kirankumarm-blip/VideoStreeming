@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen, fireEvent, act } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import LiveWebcasts, { toggleStreamAudioTracks, getAudioTrackActiveState } from './LiveWebcasts';
 import { LanguageProvider } from '../context/LanguageContext';
 
@@ -132,15 +132,13 @@ describe('Live Webcast Audio Track Muting and Badge State', () => {
     });
 
     test('renders default Mic Live status badge and toolbar button', async () => {
-      await act(async () => {
-        render(
-          <LanguageProvider>
-            <LiveWebcasts theme="dark" />
-          </LanguageProvider>
-        );
-      });
+      render(
+        <LanguageProvider>
+          <LiveWebcasts theme="dark" />
+        </LanguageProvider>
+      );
 
-      const micBadge = screen.getByTestId('live-mic-badge');
+      const micBadge = await screen.findByTestId('live-mic-badge');
       const micBtn = screen.getByTestId('mic-toggle-btn');
 
       expect(micBadge).toHaveTextContent(/Mic Live/i);
@@ -148,21 +146,19 @@ describe('Live Webcast Audio Track Muting and Badge State', () => {
     });
 
     test('toggling mic when camera stream is active sets track.enabled=false and updates badge to Mic Muted', async () => {
-      await act(async () => {
-        render(
-          <LanguageProvider>
-            <LiveWebcasts theme="dark" />
-          </LanguageProvider>
-        );
-      });
+      render(
+        <LanguageProvider>
+          <LiveWebcasts theme="dark" />
+        </LanguageProvider>
+      );
 
       // Turn camera ON to initialize mediaStreamRef with audio track
-      const camBtn = screen.getByText(/Webcam Off/i);
-      await act(async () => {
-        fireEvent.click(camBtn);
-      });
+      const camBtn = await screen.findByText(/Webcam Off/i);
+      fireEvent.click(camBtn);
 
-      expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalled();
+      await waitFor(() => {
+        expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalled();
+      });
       expect(mockAudioTrack.enabled).toBe(true);
 
       const micBadge = screen.getByTestId('live-mic-badge');
@@ -170,9 +166,7 @@ describe('Live Webcast Audio Track Muting and Badge State', () => {
       expect(micBadge).toHaveTextContent(/Mic Live/i);
 
       // Now click Mute on the mic button
-      await act(async () => {
-        fireEvent.click(micBtn);
-      });
+      fireEvent.click(micBtn);
 
       // Verifies outgoing audio track on the stream is set to enabled = false
       expect(mockAudioTrack.enabled).toBe(false);
@@ -182,9 +176,7 @@ describe('Live Webcast Audio Track Muting and Badge State', () => {
       expect(micBtn).toHaveTextContent(/Mic Muted/i);
 
       // Click Unmute: track is re-enabled and badge displays Mic Live
-      await act(async () => {
-        fireEvent.click(micBtn);
-      });
+      fireEvent.click(micBtn);
 
       expect(mockAudioTrack.enabled).toBe(true);
       expect(micBadge).toHaveTextContent(/Mic Live/i);
@@ -192,18 +184,17 @@ describe('Live Webcast Audio Track Muting and Badge State', () => {
     });
 
     test('audio track hardware mute event synchronizes badge display', async () => {
-      await act(async () => {
-        render(
-          <LanguageProvider>
-            <LiveWebcasts theme="dark" />
-          </LanguageProvider>
-        );
-      });
+      render(
+        <LanguageProvider>
+          <LiveWebcasts theme="dark" />
+        </LanguageProvider>
+      );
 
       // Turn on camera
-      const camBtn = screen.getByText(/Webcam Off/i);
-      await act(async () => {
-        fireEvent.click(camBtn);
+      const camBtn = await screen.findByText(/Webcam Off/i);
+      fireEvent.click(camBtn);
+      await waitFor(() => {
+        expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalled();
       });
 
       // Simulate hardware/external track mute

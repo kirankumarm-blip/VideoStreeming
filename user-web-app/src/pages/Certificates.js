@@ -1,5 +1,4 @@
-import React, { useState, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
+import React, { useState, useEffect, useRef } from 'react';
 import { useLanguage } from '../context/LanguageContext';
 import { useAuth } from '../context/AuthContext';
 import { formatDate } from '../utils/dateFormatter';
@@ -33,7 +32,6 @@ const DEFAULT_CERTIFICATES = [
 ];
 
 const Certificates = () => {
-  const navigate = useNavigate();
   const { t } = useLanguage();
   const { user } = useAuth();
   const [certificates, setCertificates] = useState([]);
@@ -77,11 +75,14 @@ const Certificates = () => {
     }
   };
 
+  const loadAllCertificatesRef = useRef(null);
+  loadAllCertificatesRef.current = loadAllCertificates;
+
   useEffect(() => {
-    loadAllCertificates();
+    loadAllCertificatesRef.current?.();
 
     const handleCertEarned = () => {
-      loadAllCertificates();
+      loadAllCertificatesRef.current?.();
     };
 
     window.addEventListener('certificate_earned', handleCertEarned);

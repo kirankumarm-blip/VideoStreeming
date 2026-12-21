@@ -13,7 +13,7 @@ describe('ConfirmDialog Component (user-web-app)', () => {
         onCancel={jest.fn()}
       />
     );
-    expect(container.firstChild).toBeNull();
+    expect(container).toBeEmptyDOMElement();
   });
 
   test('renders dialog content when isOpen is true', () => {

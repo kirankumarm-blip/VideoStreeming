@@ -1,13 +1,11 @@
 import {
   validateInternationalPhoneNumber,
   parsePastedInternationalNumber,
-  resolveInitialCountry,
-  buildCountryList
+  resolveInitialCountry
 } from '../components/InternationalPhoneInput';
 import {
   validatePostalCode,
-  getPostalCodePlaceholder,
-  POSTAL_CODE_PATTERNS
+  getPostalCodePlaceholder
 } from './postalCodeValidator';
 
 describe('Country-Aware Phone and Postal Code Validation', () => {

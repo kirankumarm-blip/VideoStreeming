@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useLanguage } from '../context/LanguageContext';
 import { useAuth } from '../context/AuthContext';
 import { getAccessToken } from '../services/api';
-import { getApiBaseUrl, calculateBackoffDelay } from '../utils/apiUrl';
+import { getApiBaseUrl, calculateBackoffDelay, isApiBaseUrlConfigured, getApiConfigurationError } from '../utils/apiUrl';
 import { generateCorrelationId, handleFormApiError } from '../utils/formErrorHandler';
 import logger from '../utils/logger';
 import { toast } from '../context/ToastContext';
@@ -19,6 +19,7 @@ const StudyRooms = () => {
   const [joinCodeInput, setJoinCodeInput] = useState('');
   const [joinError, setJoinError] = useState('');
   const [authError, setAuthError] = useState(false);
+  const [configError, setConfigError] = useState('');
 
   // Create room modal / state
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -87,6 +88,17 @@ const StudyRooms = () => {
     // Do not initiate background poll if tab is hidden
     if (!isManual && typeof document !== 'undefined' && document.visibilityState === 'hidden') {
       clearPollTimer();
+      return;
+    }
+
+    // Do not initiate API requests without a valid HTTP/HTTPS API base URL configuration
+    if (!isApiBaseUrlConfigured()) {
+      clearPollTimer();
+      setConfigError(
+        getApiConfigurationError({ requireConfigured: true }) ||
+          'API base URL is missing or invalid.'
+      );
+      setLoading(false);
       return;
     }
 
@@ -209,6 +221,14 @@ const StudyRooms = () => {
     if (!code) return;
 
     try {
+      if (!isApiBaseUrlConfigured()) {
+        setJoinError(
+          getApiConfigurationError({ requireConfigured: true }) ||
+            'API base URL is missing or invalid.'
+        );
+        return;
+      }
+
       const apiBase = getApiBaseUrl();
       const token = getAccessToken();
       const headers = { 'Accept': 'application/json' };
@@ -240,6 +260,14 @@ const StudyRooms = () => {
     const clientCorrelationId = generateCorrelationId();
 
     try {
+      if (!isApiBaseUrlConfigured()) {
+        setCreateError(
+          getApiConfigurationError({ requireConfigured: true }) ||
+            'API base URL is missing or invalid.'
+        );
+        return;
+      }
+
       const payload = {
         title: newRoomTitle.trim() || `${user.name || user.username || 'Learner'}'s Study Room`,
         courseId: selectedCourse,
@@ -433,6 +461,30 @@ const StudyRooms = () => {
           </div>
         )}
       </div>
+
+      {/* API Configuration Error Banner */}
+      {configError && (
+        <div
+          role="alert"
+          data-testid="study-rooms-config-error"
+          style={{
+            padding: '14px 18px',
+            borderRadius: '14px',
+            backgroundColor: 'rgba(239, 68, 68, 0.1)',
+            border: '1px solid rgba(239, 68, 68, 0.3)',
+            color: '#ef4444',
+            marginBottom: '24px',
+            fontSize: '13px',
+            fontWeight: 600,
+            display: 'flex',
+            alignItems: 'center',
+            gap: '10px'
+          }}
+        >
+          <span>⚠️</span>
+          <span>{configError}</span>
+        </div>
+      )}
 
       {/* Authentication Error Banner */}
       {authError && (
@@ -750,8 +802,7 @@ const StudyRooms = () => {
 
               {/* Success Message Alert */}
               {createSuccess && (
-                <div 
-                  role="status"
+                <output
                   data-testid="create-room-success"
                   style={{
                     padding: '12px 16px',
@@ -768,8 +819,8 @@ const StudyRooms = () => {
                   }}
                 >
                   <span>✅</span>
-                  <div>{createSuccess}</div>
-                </div>
+                  <span>{createSuccess}</span>
+                </output>
               )}
 
               <div style={{ marginBottom: '18px' }}>

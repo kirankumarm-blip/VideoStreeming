@@ -8,85 +8,35 @@
  * the request using the cryptographically signed session token / cookie and database record.
  */
 
-export const ROLES = Object.freeze({
-  SUPER_ADMIN: 'super_admin',
-  ADMIN: 'admin',
-  AUTHOR_ADMIN: 'author_admin',
-  USER: 'user',
-});
+import {
+  normalizeRole as normalizeSharedRole,
+  hasPermission as checkSharedPermission
+} from '@xlurn/shared/roles';
+import logger from '../utils/logger';
 
-export const ROLE_LABELS = Object.freeze({
-  [ROLES.SUPER_ADMIN]: 'Super Administrator',
-  [ROLES.ADMIN]: 'Administrator',
-  [ROLES.AUTHOR_ADMIN]: 'Author Administrator',
-  [ROLES.USER]: 'Learner / End User',
-});
+export { ROLES, ROLE_LABELS, isLearnerRole, isAdminRole } from '@xlurn/shared/roles';
 
-/**
- * Normalizes raw role identifiers (numeric or string) into canonical ROLES.
- * @param {string|number|object} roleOrUser
- * @returns {string} One of ROLES.* or 'unknown'
- */
-export const normalizeRole = (roleOrUser) => {
-  if (!roleOrUser) return 'unknown';
-
-  let rawRole = roleOrUser;
-  if (typeof roleOrUser === 'object') {
-    rawRole = roleOrUser.role ?? roleOrUser.role_id;
-  }
-
-  const str = String(rawRole ?? '').trim().toLowerCase();
-
-  // Super Admin: 1, '1', 'super_admin', 'superadmin', 'super admin'
-  if (str === '1' || str === 'super_admin' || str === 'superadmin' || str === 'super admin') {
-    return ROLES.SUPER_ADMIN;
-  }
-
-  // Author Admin: 4, '4', 'author_admin', 'authoradmin', 'author admin'
-  if (str === '4' || str === 'author_admin' || str === 'authoradmin' || str === 'author admin') {
-    return ROLES.AUTHOR_ADMIN;
-  }
-
-  // Admin: 2, '2', 'admin', 'client_admin', 'clientadmin', 'client admin'
-  if (str === '2' || str === 'admin' || str === 'client_admin' || str === 'clientadmin' || str === 'client admin') {
-    return ROLES.ADMIN;
-  }
-
-  // Learner / End User: 3, '3', 'user', 'student', 'learner', 'end_user'
-  if (str === '3' || str === 'user' || str === 'student' || str === 'learner' || str === 'end_user') {
-    return ROLES.USER;
-  }
-
-  return str || 'unknown';
+const warnUnrecognisedRole = (unknownRole) => {
+  logger.warn('Unrecognised role:', unknownRole);
 };
 
 /**
+ * Normalizes raw role identifiers (numeric or string) into canonical ROLES.
+ * Any unrecognised or misspelled role logs a warning and resolves to 'unknown'.
+ * @param {string|number|object} roleOrUser
+ * @returns {string} One of ROLES.* or 'unknown'
+ */
+export const normalizeRole = (roleOrUser) =>
+  normalizeSharedRole(roleOrUser, { onUnknown: warnUnrecognisedRole });
+
+/**
  * Checks whether a given role is allowed to access an array of permitted roles.
- * Super Admin has access to all administrative views.
+ * Follows a strict default-deny approach: unknown or non-admin roles are always denied,
+ * and unrecognised entries in allowedRoles are never treated as valid permissions.
  *
  * @param {string|number|object} userOrRole - The user's role or user object
  * @param {string[]} allowedRoles - Array of permitted roles
  * @returns {boolean}
  */
-export const hasPermission = (userOrRole, allowedRoles = []) => {
-  if (!userOrRole || !Array.isArray(allowedRoles) || allowedRoles.length === 0) {
-    return false;
-  }
-
-  const normalizedUserRole = normalizeRole(userOrRole);
-
-  // End users and unauthenticated guests have no admin portal permissions
-  if (normalizedUserRole === ROLES.USER || normalizedUserRole === 'unknown') {
-    return false;
-  }
-
-  // Normalize allowed roles
-  const normalizedAllowed = allowedRoles.map(r => normalizeRole(r));
-
-  // Super Admin has universal access to all admin views
-  if (normalizedUserRole === ROLES.SUPER_ADMIN) {
-    return true;
-  }
-
-  return normalizedAllowed.includes(normalizedUserRole);
-};
+export const hasPermission = (userOrRole, allowedRoles = []) =>
+  checkSharedPermission(userOrRole, allowedRoles, { onUnknown: warnUnrecognisedRole });

@@ -1,39 +1,126 @@
-import { getAssetUrl, getAssetBaseUrl } from '../utils/assetUrl';
-import { getApiBaseUrl, calculateBackoffDelay } from '../utils/apiUrl';
-import { 
-  generateCorrelationId,
-  extractRequestId,
-  sanitizeErrorMessage,
-  formatDisplayErrorMessage,
-  logFormError,
-  handleFormApiError 
-} from '../utils/formErrorHandler';
+import { isAdminRole } from '@xlurn/shared/roles';
+import { getAssetBaseUrl } from '../utils/assetUrl';
+import { validateApiOrigin } from '../utils/apiUrl';
+import { getConfiguredWebhookBaseUrl } from '../utils/envConfig';
+import logger from '../utils/logger';
+import { toast } from '../context/ToastContext';
 
-export { 
-  getAssetUrl, 
-  getAssetBaseUrl, 
-  getApiBaseUrl, 
-  calculateBackoffDelay,
-  generateCorrelationId,
-  extractRequestId,
-  sanitizeErrorMessage,
-  formatDisplayErrorMessage,
-  logFormError,
-  handleFormApiError 
+export { getAssetUrl, getAssetBaseUrl } from '../utils/assetUrl';
+export { getApiBaseUrl, calculateBackoffDelay, ALLOWED_ORIGINS, validateApiOrigin } from '../utils/apiUrl';
+
+// Canonical session expiry window (1 hour in milliseconds) shared across session & inactivity timers
+export const SESSION_TTL_MS = 60 * 60 * 1000;
+// Safe upper bound for server-issued session expiry timestamps (24 hours)
+export const MAX_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+// Default timeout for waiting on backend logout before forcing local session cleanup
+export const LOGOUT_TIMEOUT_MS = 5000;
+
+/**
+ * Parses an expiry timestamp using Number() + Number.isFinite() and clamps it
+ * to [1, now + maxFutureMs]. Returns null for missing, blank, non-finite, or <= 0 values.
+ */
+export const parseExpiryTimestamp = (
+  rawValue,
+  { now = Date.now(), maxFutureMs = MAX_SESSION_TTL_MS } = {}
+) => {
+  if (rawValue === null || rawValue === undefined || typeof rawValue === 'boolean') {
+    return null;
+  }
+  const str = String(rawValue).trim();
+  if (!str) {
+    return null;
+  }
+  const parsed = Number(str);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return null;
+  }
+  return Math.min(parsed, now + maxFutureMs);
 };
 
-export const getBaseUrl = () => {
-  let url = '';
-  try {
-    url = process.env.REACT_APP_WEBHOOK_BASE_URL ||
-          process.env.VITE_WEBHOOK_BASE_URL ||
-          (process.env.REACT_APP_API_BASE_URL && process.env.REACT_APP_API_BASE_URL.includes('/webhook') ? process.env.REACT_APP_API_BASE_URL : '') ||
-          (process.env.VITE_API_BASE_URL && process.env.VITE_API_BASE_URL.includes('/webhook') ? process.env.VITE_API_BASE_URL : '') ||
-          'https://uat-02-admin-api.darpanx.com/webhook';
-  } catch (e) {
-    url = 'https://uat-02-admin-api.darpanx.com/webhook';
+/**
+ * Parses an activity timestamp using Number() + Number.isFinite() and clamps it
+ * to [1, now]. Returns null for missing, blank, non-finite, or <= 0 values.
+ */
+export const parseActivityTimestamp = (rawValue, { now = Date.now() } = {}) => {
+  if (rawValue === null || rawValue === undefined || typeof rawValue === 'boolean') {
+    return null;
   }
-  return (url || '').trim().replace(/\/+$/, '');
+  const str = String(rawValue).trim();
+  if (!str) {
+    return null;
+  }
+  const parsed = Number(str);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return null;
+  }
+  return Math.min(parsed, now);
+};
+export {
+  generateCorrelationId,
+  extractRequestId,
+  sanitizeErrorMessage,
+  formatDisplayErrorMessage,
+  logFormError,
+  handleFormApiError
+} from '../utils/formErrorHandler';
+
+export const getBaseUrl = () => {
+  const url = getConfiguredWebhookBaseUrl() || 'https://uat-02-admin-api.darpanx.com/webhook';
+  return validateApiOrigin(url);
+};
+
+// Router-independent authentication expiration error & central subscriber registry
+const authExpiredListeners = new Set();
+let activeRefreshPromise = null;
+
+export const createAuthExpiredError = (message = 'Session expired. Please login again.') =>
+  Object.assign(new Error(message), {
+    status: 401,
+    statusCode: 401,
+    code: 'AUTH_EXPIRED',
+    redirect: '/login',
+  });
+
+export const onAuthExpired = (listener) => {
+  if (typeof listener !== 'function') return () => {};
+  authExpiredListeners.add(listener);
+  return () => {
+    authExpiredListeners.delete(listener);
+  };
+};
+
+export const notifyAuthExpired = (error) => {
+  const authError = error?.code === 'AUTH_EXPIRED' ? error : createAuthExpiredError(error?.message);
+  authExpiredListeners.forEach((listener) => {
+    try {
+      listener(authError);
+    } catch (listenerErr) {
+      logger.error('Auth expired listener failed:', listenerErr);
+    }
+  });
+};
+
+const refreshAuthSession = async (refreshToken) => {
+  if (!activeRefreshPromise) {
+    activeRefreshPromise = (async () => {
+      const refreshResponse = await fetch(`${getBaseUrl()}/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken }),
+      });
+
+      if (!refreshResponse.ok) {
+        return null;
+      }
+
+      const data = await refreshResponse.json();
+      setTokens(data.accessToken, data.refreshToken);
+      return data;
+    })().finally(() => {
+      activeRefreshPromise = null;
+    });
+  }
+  return activeRefreshPromise;
 };
 
 // Token validation helper
@@ -113,21 +200,23 @@ export const parseJwtPayload = (token) => {
     const parts = token.split('.');
     if (parts.length !== 3) return null;
     let base64Url = parts[1];
-    let base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+    let base64 = base64Url.replaceAll('-', '+').replaceAll('_', '/');
     const pad = (4 - (base64.length % 4)) % 4;
     base64 += '='.repeat(pad);
     try {
       const jsonPayload = decodeURIComponent(
         atob(base64)
           .split('')
-          .map((c) => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
+          .map((c) => '%' + ('00' + c.codePointAt(0).toString(16)).slice(-2))
           .join('')
       );
       return JSON.parse(jsonPayload);
     } catch (e1) {
+      logger.debug('JWT UTF-8 decode fallback triggered:', e1);
       return JSON.parse(atob(base64));
     }
   } catch (e) {
+    logger.warn('Failed to parse JWT payload:', e);
     return null;
   }
 };
@@ -155,11 +244,17 @@ export const isTokenExpired = (token) => {
 
     // Detect substantial clock skew between client and server (e.g. client clock is ahead/behind by > 1 hour)
     const clockSkew = nowSeconds - iatSeconds;
-    if (tokenLifetime > 0 && Math.abs(clockSkew) > 3600) {
+    const sessionTtlSeconds = SESSION_TTL_MS / 1000;
+    if (tokenLifetime > 0 && Math.abs(clockSkew) > sessionTtlSeconds) {
       // Calculate remaining validity based on elapsed local time since login activity
-      const lastActivity = parseInt(localStorage.getItem('lastUserActivity') || '0', 10);
-      if (lastActivity > 0) {
-        const elapsedSec = (Date.now() - lastActivity) / 1000;
+      const rawLastActivity = localStorage.getItem('lastUserActivity');
+      if (rawLastActivity !== null) {
+        const now = Date.now();
+        const lastActivity = parseActivityTimestamp(rawLastActivity, { now });
+        if (lastActivity === null) {
+          return true; // Fail closed on invalid or non-finite activity timestamp
+        }
+        const elapsedSec = Math.max(0, (now - lastActivity) / 1000);
         return elapsedSec > tokenLifetime;
       }
       return false;
@@ -181,13 +276,13 @@ export const getCurrentUser = () => {
     if (!rawUser) return null;
     const u = JSON.parse(rawUser);
     if (!u || typeof u !== 'object') return null;
-    const role = String(u.role || u.role_id || '').toLowerCase();
     // If the active user in localStorage is an admin, it's not a learner session
-    if (role === 'admin' || role === 'super_admin' || role === 'author_admin' || role === 'author admin' || role === '4' || role === '1') {
+    if (isAdminRole(u.role ?? u.role_id)) {
       return null;
     }
     return u;
   } catch (e) {
+    logger.warn('Failed to read current learner user from storage:', e);
     return null;
   }
 };
@@ -198,326 +293,354 @@ export const setCurrentUser = (user) => {
 };
 
 function rc4(key, str) {
-  var s = [], j = 0, x, res = '';
-  var i;
-  for (i = 0; i < 256; i++) { s[i] = i; }
-  for (i = 0; i < 256; i++) {
-    j = (j + s[i] + key.charCodeAt(i % key.length)) % 256;
-    x = s[i]; s[i] = s[j]; s[j] = x;
+  const s = [];
+  let j = 0;
+  let x;
+  let res = '';
+  for (let i = 0; i < 256; i++) {
+    s[i] = i;
   }
-  i = 0; j = 0;
-  for (var y = 0; y < str.length; y++) {
+  for (let i = 0; i < 256; i++) {
+    j = (j + s[i] + key.codePointAt(i % key.length)) % 256;
+    x = s[i];
+    s[i] = s[j];
+    s[j] = x;
+  }
+  let i = 0;
+  j = 0;
+  for (let y = 0; y < str.length; y++) {
     i = (i + 1) % 256;
     j = (j + s[i]) % 256;
-    x = s[i]; s[i] = s[j]; s[j] = x;
-    res += String.fromCharCode(str.charCodeAt(y) ^ s[(s[i] + s[j]) % 256]);
+    x = s[i];
+    s[i] = s[j];
+    s[j] = x;
+    res += String.fromCodePoint(str.codePointAt(y) ^ s[(s[i] + s[j]) % 256]);
   }
   return res;
 }
 
 export function encryptPayload(plaintext) {
-  if (!plaintext) return "";
+  if (!plaintext) return '';
   try {
-    const key = "LurnAxSecretEncryptionKey2026";
-    const utf8Bytes = unescape(encodeURIComponent(plaintext));
+    if (typeof plaintext !== 'string') {
+      throw new TypeError('Plaintext must be a string');
+    }
+    const key = 'LurnAxSecretEncryptionKey2026';
+    const utf8Bytes = Array.from(new TextEncoder().encode(plaintext), (b) => String.fromCodePoint(b)).join('');
     const encryptedBytes = rc4(key, utf8Bytes);
     return btoa(encryptedBytes);
   } catch (e) {
-    return plaintext;
+    logger.warn('Payload encryption failed:', e);
+    throw new Error('payload-encryption-failed');
   }
 }
 
 export function decryptUrl(ciphertextBase64) {
-  if (!ciphertextBase64) return "";
+  if (!ciphertextBase64) return '';
   try {
-    const key = "LurnAxSecretEncryptionKey2026";
+    const key = 'LurnAxSecretEncryptionKey2026';
     const decodedBytes = atob(ciphertextBase64);
     const decryptedBytes = rc4(key, decodedBytes);
-    return decodeURIComponent(escape(decryptedBytes));
+    const byteArray = Uint8Array.from(decryptedBytes, (ch) => ch.codePointAt(0));
+    return new TextDecoder().decode(byteArray);
   } catch (e) {
+    logger.debug('Value is not an encrypted payload:', e);
     return ciphertextBase64;
   }
 }
 
 export function decryptIfNeeded(val) {
   if (typeof val !== 'string' || !val) return val;
-  let res = val;
-  if (!res.startsWith('http://') && !res.startsWith('https://') && !res.startsWith('/') && !res.startsWith('data:') && !res.startsWith('blob:')) {
+  if (!val.startsWith('http://') && !val.startsWith('https://') && !val.startsWith('/') && !val.startsWith('data:') && !val.startsWith('blob:')) {
     try {
-      const decrypted = decryptUrl(res);
+      const decrypted = decryptUrl(val);
       if (decrypted && (decrypted.startsWith('http://') || decrypted.startsWith('https://') || decrypted.startsWith('/') || decrypted.startsWith('data:') || decrypted.startsWith('blob:'))) {
-        res = decrypted;
+        return decrypted;
       }
-    } catch (e) {}
-  }
-  if (typeof res === 'string') {
-    res = res.replace(/([^:])\/\/+/g, '/');
-    if (res.includes('localhost:5000')) {
-      res = res.replace('localhost:5000', 'localhost:5050');
+    } catch (error) {
+      logger.error('URL decryption failed:', error);
+      toast.error('Unable to process the requested URL. Please try again.');
     }
   }
-  return res;
+  return val;
 }
+
+const DECRYPT_FIELD_KEYS = new Set([
+  'videoUrl',
+  'video_url',
+  'thumbnailUrl',
+  'thumbnail_url',
+  'thumbnail',
+  'banner',
+  'file_url',
+  'fileUrl',
+  'url',
+  'download_url',
+  'file'
+]);
+
+const USER_LIST_URL_SUFFIXES = [
+  '/vdUser',
+  '/admins',
+  '/users',
+  '/adminUsers',
+  '/adminVideos',
+  '/categories',
+  '/videos',
+  '/notifications',
+  '/subscriptions',
+  '/plans'
+];
+
+const USER_LIST_URL_SUBSTRINGS = [
+  '/vdadminUsers',
+  '/vdadminVideos',
+  '/vd_subscriptions',
+  '/vdsubscriptions',
+  '/history',
+  '/favorites',
+  '/transactions',
+  '/reports',
+  '/admin-logs',
+  '/monitoring',
+  'analytics'
+];
+
+const USER_LIST_FORM_STEPS = new Set([
+  'getPlans',
+  'getAllAdmins',
+  'getMyUsers',
+  'blockedUsers',
+  'getUserLogs',
+  'getAllVideos',
+  'getCategories',
+  'getVisibilities',
+  'analytics',
+  'getAdmin',
+  'getAdmins',
+  'GetAdmins',
+  'getAdminSA',
+  'GetAdminSA',
+  'getAllCourses',
+  'users_all',
+  'users_logs',
+  'users_blocked',
+  'getAllVidoes',
+  'levels',
+  'getGender',
+  'getStates',
+  'getCity',
+  'list'
+]);
 
 function decryptResponseData(data) {
   if (!data) return data;
   if (Array.isArray(data)) {
-    return data.map(item => decryptResponseData(item));
+    return data.map((item) => decryptResponseData(item));
   }
-  if (typeof data === 'object') {
-    const keysToDecrypt = ['videoUrl', 'video_url', 'thumbnailUrl', 'thumbnail_url', 'thumbnail', 'banner', 'file_url', 'fileUrl', 'url', 'download_url', 'file'];
-    const result = {};
-    for (const key in data) {
-      if (Object.prototype.hasOwnProperty.call(data, key)) {
-        if (keysToDecrypt.includes(key)) {
-          result[key] = decryptIfNeeded(data[key]);
-        } else {
-          result[key] = decryptResponseData(data[key]);
-        }
-      }
+  if (typeof data !== 'object') {
+    return data;
+  }
+  const result = {};
+  for (const key of Object.keys(data)) {
+    if (Object.hasOwn(data, key)) {
+      result[key] = DECRYPT_FIELD_KEYS.has(key)
+        ? decryptIfNeeded(data[key])
+        : decryptResponseData(data[key]);
     }
-    return result;
   }
-  return data;
+  return result;
 }
+
+const normalizeUserEndpoint = (endpoint) => {
+  if (endpoint.startsWith('/auth/login')) return '/vdlogin';
+  if (endpoint.startsWith('/vd')) return endpoint;
+  if (endpoint.startsWith('vd')) return `/${endpoint}`;
+  if (endpoint.startsWith('/')) return `/vd${endpoint.substring(1)}`;
+  return `/vd${endpoint}`;
+};
+
+const buildUserRequestHeaders = (rawHeaders, body) => {
+  const headers = { ...rawHeaders };
+  const token = getRefreshToken();
+  if (isValidToken(token)) {
+    headers.Authorization = `Bearer ${token.trim()}`;
+  } else {
+    delete headers.Authorization;
+  }
+  const authVal = String(headers.Authorization || '').trim().toLowerCase();
+  if (authVal === 'bearer' || authVal === 'bearer undefined' || authVal === 'bearer null') {
+    delete headers.Authorization;
+  }
+  if (!(body instanceof FormData)) {
+    headers['Content-Type'] = headers['Content-Type'] || 'application/json';
+  }
+  return headers;
+};
+
+const stripTokenFromBody = (body) => {
+  if (body instanceof FormData || !body || typeof body !== 'string') {
+    return body;
+  }
+  try {
+    const bodyObj = JSON.parse(body);
+    if (bodyObj.token !== undefined) {
+      delete bodyObj.token;
+      return JSON.stringify(bodyObj);
+    }
+  } catch (error) {
+    logger.warn('Failed to parse request JSON body while sanitizing payload:', error);
+  }
+  return body;
+};
+
+const throwUserAuthExpired = (message = 'Session expired. Please login again.') => {
+  clearTokens();
+  const authError = createAuthExpiredError(message);
+  notifyAuthExpired(authError);
+  throw authError;
+};
+
+const refreshUserUnauthorizedResponse = async (url, config) => {
+  try {
+    const refreshData = await refreshAuthSession(getRefreshToken());
+    if (!refreshData) {
+      throwUserAuthExpired();
+    }
+    config.headers.Authorization = `Bearer ${refreshData.token || refreshData.refreshToken || getRefreshToken()}`;
+    return await fetch(url, config);
+  } catch (e) {
+    if (e?.code === 'AUTH_EXPIRED') {
+      throw e;
+    }
+    logger.error('Token refresh failed', e);
+    throwUserAuthExpired();
+  }
+};
+
+const parseResponseBodyText = (responseRawText) => {
+  try {
+    return JSON.parse(responseRawText);
+  } catch (e) {
+    logger.debug('Response body is non-JSON text:', e);
+    return responseRawText;
+  }
+};
+
+const isUnauthorizedPayload = (status, responseData) => {
+  if (status === 401) return true;
+  if (typeof responseData === 'string') {
+    return responseData.toLowerCase().includes('not logged in');
+  }
+  if (responseData && typeof responseData === 'object') {
+    return String(responseData.message || responseData.error || '').toLowerCase().includes('not logged in');
+  }
+  return false;
+};
+
+const buildUserHttpError = (status, responseData) => {
+  let errMsg =
+    (typeof responseData === 'object' && (responseData?.message || responseData?.error)) ||
+    (typeof responseData === 'string' && responseData) ||
+    `Request failed with status ${status}`;
+  if (status === 430) {
+    errMsg = 'Your account has been deactivated. Please contact your administrator for assistance.';
+  }
+  const error = new Error(errMsg);
+  error.status = status;
+  error.statusCode = status;
+  return error;
+};
+
+const isUserListResponseEndpoint = (cleanEndpoint, optionsBody) => {
+  const urlPath = cleanEndpoint.split('?')[0];
+  let bodyObj = {};
+  if (optionsBody && typeof optionsBody === 'string') {
+    try {
+      bodyObj = JSON.parse(optionsBody);
+    } catch (error) {
+      logger.warn('Failed to parse request options body as JSON:', error);
+    }
+  }
+  return (
+    USER_LIST_URL_SUFFIXES.some((suffix) => urlPath.endsWith(suffix)) ||
+    USER_LIST_URL_SUBSTRINGS.some((sub) => urlPath.includes(sub)) ||
+    USER_LIST_FORM_STEPS.has(bodyObj.formstep) ||
+    USER_LIST_FORM_STEPS.has(bodyObj.formStep)
+  );
+};
+
+const unwrapUserResponsePayload = (responseData, isList, expectArray) => {
+  const isN8n =
+    responseData.length > 0 &&
+    responseData[0] &&
+    typeof responseData[0] === 'object' &&
+    'json' in responseData[0];
+
+  if (isN8n) {
+    if (responseData.length === 1 && Array.isArray(responseData[0].json)) {
+      return responseData[0].json;
+    }
+    const mapped = responseData.map((item) => item.json);
+    return isList || expectArray ? mapped : mapped[0] || {};
+  }
+
+  if (Array.isArray(responseData)) {
+    return isList || expectArray ? responseData : responseData[0] || {};
+  }
+
+  return responseData;
+};
 
 // Custom Fetch Wrapper with Auto Token Refresh
 async function request(endpoint, options = {}) {
-  let cleanEndpoint = endpoint;
-  if (cleanEndpoint.startsWith('/auth/login')) {
-    cleanEndpoint = '/vdlogin';
-  } else if (cleanEndpoint.startsWith('/vd')) {
-    // Already has /vd prefix
-  } else if (cleanEndpoint.startsWith('vd')) {
-    cleanEndpoint = '/' + cleanEndpoint;
-  } else if (cleanEndpoint.startsWith('/')) {
-    cleanEndpoint = '/vd' + cleanEndpoint.substring(1);
-  } else {
-    cleanEndpoint = '/vd' + cleanEndpoint;
-  }
+  const cleanEndpoint = normalizeUserEndpoint(endpoint);
   const url = `${getBaseUrl()}${cleanEndpoint}`;
-  const headers = {
-    ...options.headers,
-  };
-
-  // Attach Authorization Bearer token header: using token (refreshToken) only, not access token
-  const token = getRefreshToken();
-  if (isValidToken(token)) {
-    headers['Authorization'] = `Bearer ${token.trim()}`;
-  } else {
-    delete headers['Authorization'];
-  }
-  if (headers['Authorization']) {
-    const authVal = String(headers['Authorization']).trim();
-    if (
-      authVal === 'Bearer' ||
-      authVal === 'Bearer undefined' ||
-      authVal === 'Bearer null' ||
-      authVal.toLowerCase() === 'bearer undefined' ||
-      authVal.toLowerCase() === 'bearer null'
-    ) {
-      delete headers['Authorization'];
-    }
-  }
-
-  // Set Content-Type only if it's not a FormData (multer handles boundary)
-  if (!(options.body instanceof FormData)) {
-    headers['Content-Type'] = headers['Content-Type'] || 'application/json';
-  }
+  const headers = buildUserRequestHeaders(options.headers, options.body);
+  const sanitizedBody = stripTokenFromBody(options.body);
 
   const config = {
     ...options,
     method: 'POST', // Force POST for all UAT n8n Webhook APIs
     headers,
+    ...(sanitizedBody !== undefined ? { body: sanitizedBody } : {})
   };
 
-  // Ensure no token key is ever present in the JSON body payload
-  if (!(config.body instanceof FormData)) {
-    let bodyObj = {};
-    if (config.body && typeof config.body === 'string') {
-      try {
-        bodyObj = JSON.parse(config.body);
-        if (bodyObj.token !== undefined) {
-          delete bodyObj.token;
-          config.body = JSON.stringify(bodyObj);
-        }
-      } catch (e) {}
-    }
-  }
-
   let response = await fetch(url, config);
-
-  const isLoginRequest = 
-    url.includes('/login') || 
-    url.includes('/vdlogin') || 
-    cleanEndpoint.includes('login') || 
+  const isLoginRequest =
+    url.includes('/login') ||
+    url.includes('/vdlogin') ||
+    cleanEndpoint.includes('login') ||
     cleanEndpoint.includes('/vdlogin');
 
   // If unauthorized, try to refresh token (skip on login requests)
   if ((response.status === 401 || response.status === 403) && getRefreshToken() && !isLoginRequest) {
-    try {
-      const refreshResponse = await fetch(`${getBaseUrl()}/auth/refresh`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refreshToken: getRefreshToken() }),
-      });
-
-      if (refreshResponse.ok) {
-        const data = await refreshResponse.json();
-        setTokens(data.accessToken, data.refreshToken);
-        
-        // Retry original request with new token
-        config.headers['Authorization'] = `Bearer ${data.token || data.refreshToken || getRefreshToken()}`;
-        response = await fetch(url, config);
-      }
-    } catch (e) {
-      console.error("Token refresh failed", e);
-    }
+    response = await refreshUserUnauthorizedResponse(url, config);
   }
 
   const responseRawText = await response.text().catch(() => '');
-  let responseData = {};
-  try {
-    responseData = JSON.parse(responseRawText);
-  } catch (e) {
-    responseData = responseRawText;
-  }
+  const responseData = parseResponseBodyText(responseRawText);
 
-  const isUnauthorized = 
-    response.status === 401 ||
-    (typeof responseData === 'string' && responseData.toLowerCase().includes('not logged in')) ||
-    (responseData && typeof responseData === 'object' && String(responseData.message || responseData.error || '').toLowerCase().includes('not logged in'));
-
-  // Global 401 handling (except login): clear all authentication data and redirect to /login
-  if (isUnauthorized && !isLoginRequest) {
-    clearTokens();
-    const currentHash = typeof window !== 'undefined' ? (window.location.hash || '') : '';
-    const isAuthPage = currentHash.includes('/login') || 
-                       currentHash.includes('/signup') || 
-                       currentHash.includes('/forgot-password') || 
-                       currentHash.includes('/reset-password');
-    if (!isAuthPage && typeof window !== 'undefined') {
-      sessionStorage.setItem('sessionExpired', 'true');
-      window.location.hash = '#/login';
-      window.dispatchEvent(new Event('hashchange'));
-    }
-    const errMsg = (responseData && (responseData.message || responseData.error)) || 'Session expired or unauthorized. Please log in again.';
-    const error = new Error(errMsg);
-    error.status = 401;
-    error.statusCode = 401;
-    throw error;
+  // Global 401 handling (except login): clear tokens and throw structured AUTH_EXPIRED error for central router handling
+  if (isUnauthorizedPayload(response.status, responseData) && !isLoginRequest) {
+    const errMsg = responseData?.message || responseData?.error || 'Session expired. Please login again.';
+    throwUserAuthExpired(errMsg);
   }
 
   if (!response.ok) {
-    let errMsg = (typeof responseData === 'object' && (responseData.message || responseData.error)) || (typeof responseData === 'string' && responseData) || `Request failed with status ${response.status}`;
-    if (response.status === 430 || response.status === '430') {
-      errMsg = 'Your account has been deactivated. Please contact your administrator for assistance.';
-    }
-    const error = new Error(errMsg);
-    error.status = response.status;
-    error.statusCode = response.status;
-    throw error;
+    throw buildUserHttpError(response.status, responseData);
   }
-  if (Array.isArray(responseData)) {
-    // Determine if the URL or formStep/payload indicates a list
-    const urlPath = cleanEndpoint.split('?')[0];
-    let bodyObj = {};
-    if (options.body && typeof options.body === 'string') {
-      try {
-        bodyObj = JSON.parse(options.body);
-      } catch (e) {}
-    }
-    
-    const isList = 
-      urlPath.endsWith('/vdUser') ||
-      urlPath.endsWith('/admins') ||
-      urlPath.endsWith('/users') ||
-      urlPath.endsWith('/adminUsers') ||
-      urlPath.includes('/vdadminUsers') ||
-      urlPath.endsWith('/adminVideos') ||
-      urlPath.includes('/vdadminVideos') ||
-      urlPath.endsWith('/categories') ||
-      urlPath.endsWith('/videos') ||
-      urlPath.endsWith('/notifications') ||
-      urlPath.endsWith('/subscriptions') ||
-      urlPath.includes('/vd_subscriptions') ||
-      urlPath.includes('/vdsubscriptions') ||
-      urlPath.endsWith('/plans') ||
-      urlPath.includes('/history') ||
-      urlPath.includes('/favorites') ||
-      urlPath.includes('/transactions') ||
-      urlPath.includes('/reports') ||
-      urlPath.includes('/admin-logs') ||
-      urlPath.includes('/monitoring') ||
-      urlPath.includes('analytics') ||
-      bodyObj.formstep === 'getPlans' ||
-      bodyObj.formStep === 'getPlans' ||
-      bodyObj.formStep === 'getAllAdmins' ||
-      bodyObj.formStep === 'getMyUsers' ||
-      bodyObj.formStep === 'blockedUsers' ||
-      bodyObj.formStep === 'getUserLogs' ||
-      bodyObj.formStep === 'getAllVideos' ||
-      bodyObj.formStep === 'getCategories' ||
-      bodyObj.formStep === 'getVisibilities' ||
-      bodyObj.formStep === 'analytics' ||
-      bodyObj.formStep === 'getAdmin' ||
-      bodyObj.formStep === 'getAdmins' ||
-      bodyObj.formstep === 'GetAdmins' ||
-      bodyObj.formStep === 'GetAdmins' ||
-      bodyObj.formstep === 'getAdminSA' ||
-      bodyObj.formStep === 'getAdminSA' ||
-      bodyObj.formstep === 'GetAdminSA' ||
-      bodyObj.formStep === 'GetAdminSA' ||
-      bodyObj.formstep === 'getAllCourses' ||
-      bodyObj.formStep === 'getAllCourses' ||
-      bodyObj.formstep === 'users_all' ||
-      bodyObj.formstep === 'users_logs' ||
-      bodyObj.formstep === 'users_blocked' ||
-      bodyObj.formstep === 'getAllVidoes' ||
-      bodyObj.formstep === 'getCategories' ||
-      bodyObj.formstep === 'analytics' ||
-      bodyObj.formstep === 'levels' ||
-      bodyObj.formstep === 'getGender' ||
-      bodyObj.formStep === 'getGender' ||
-      bodyObj.formstep === 'getStates' ||
-      bodyObj.formStep === 'getStates' ||
-      bodyObj.formstep === 'getCity' ||
-      bodyObj.formStep === 'getCity' ||
-      bodyObj.formStep === 'list';
 
-    const isN8n = responseData.length > 0 && responseData[0] && typeof responseData[0] === 'object' && 'json' in responseData[0];
-    let result;
-    if (isN8n) {
-      // Check if it's a single item containing an array: [{ json: [...] }]
-      if (responseData.length === 1 && Array.isArray(responseData[0].json)) {
-        result = responseData[0].json;
-      } else {
-        const mapped = responseData.map(item => item.json);
-        if (isList || (options && options.expectArray)) {
-          result = mapped;
-        } else {
-          result = mapped[0] || {};
-        }
-      }
-    } else {
-      // Standard array or object (like from mock server or flat UAT webhook responses)
-      if (Array.isArray(responseData)) {
-        if (isList || (options && options.expectArray)) {
-          result = responseData;
-        } else {
-          result = responseData[0] || {};
-        }
-      } else {
-        result = responseData;
-      }
-    }
+  if (Array.isArray(responseData)) {
+    const isList = isUserListResponseEndpoint(cleanEndpoint, options.body);
+    const result = unwrapUserResponsePayload(responseData, isList, options?.expectArray);
     return decryptResponseData(result);
   }
   return decryptResponseData(responseData);
 }
 
 async function uploadRequest(endpoint, options = {}) {
-  const baseUrl = getAssetBaseUrl() || (typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') ? 'http://localhost:5050' : 'http://localhost:5050');
+  const baseUrl = getAssetBaseUrl() || (typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') ? 'http://localhost:5050' : '');
   const url = `${baseUrl}${endpoint}`;
   const headers = {
     ...options.headers,
@@ -568,8 +691,8 @@ export const getDeviceDetails = () => {
   }
 
   let deviceModel = nav.platform || 'Unknown';
-  const match = ua.match(/\(([^)]+)\)/);
-  if (match && match[1]) {
+  const match = /\(([^()]+)\)/.exec(ua);
+  if (match?.[1]) {
     deviceModel = match[1];
   }
 
@@ -602,16 +725,103 @@ export const getDeviceDetails = () => {
   };
 };
 
+const createLogoutTimeout = (timeoutMs, controller) => {
+  let timerId = null;
+  const promise = new Promise((_, reject) => {
+    timerId = setTimeout(() => {
+      if (controller && typeof controller.abort === 'function') {
+        controller.abort();
+      }
+      reject(new Error(`Logout request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+  return {
+    promise,
+    cancel: () => {
+      if (timerId) clearTimeout(timerId);
+    }
+  };
+};
+
+/**
+ * Awaits server-side logout/cookie revocation (bounded by timeoutMs) BEFORE clearing local tokens.
+ * Logs and displays a toast error if the server logout fails or times out.
+ */
+export const performServerLogout = async ({
+  timeoutMs = LOGOUT_TIMEOUT_MS,
+  logoutType = 1,
+  deviceDetails = null
+} = {}) => {
+  const baseUrl = getBaseUrl();
+  const activeToken = getAccessToken() || getRefreshToken();
+  const details = deviceDetails || getDeviceDetails();
+  let serverLogoutSucceeded = true;
+
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timeoutControl = createLogoutTimeout(timeoutMs, controller);
+
+  try {
+    const logoutPayload = JSON.stringify({
+      formStep: 'logout',
+      logout_type: logoutType,
+      device_type: details.device_type,
+      device_model: details.device_model,
+      brand: details.brand,
+      device_info: details.device_info
+    });
+
+    let serverRequest = null;
+    if (baseUrl && !baseUrl.includes('darpanx.com')) {
+      const headers = { 'Content-Type': 'application/json' };
+      if (isValidToken(activeToken)) {
+        headers.Authorization = `Bearer ${activeToken.trim()}`;
+      }
+      serverRequest = fetch(`${baseUrl}/auth/logout`, {
+        method: 'POST',
+        headers,
+        credentials: 'include',
+        ...(controller ? { signal: controller.signal } : {}),
+        body: logoutPayload
+      }).then((res) => {
+        if (res && res.ok === false) {
+          throw new Error(`Logout failed with status ${res.status}`);
+        }
+        return res;
+      });
+    } else if (activeToken && isValidToken(activeToken)) {
+      serverRequest = request('/logout', {
+        method: 'POST',
+        body: logoutPayload
+      });
+    }
+
+    if (serverRequest) {
+      await Promise.race([serverRequest, timeoutControl.promise]);
+    }
+  } catch (error) {
+    serverLogoutSucceeded = false;
+    logger.error('Server logout failed:', error);
+    toast.error('Unable to complete server logout. Please check your connection.');
+  } finally {
+    timeoutControl.cancel();
+    clearTokens();
+  }
+
+  return { success: serverLogoutSucceeded };
+};
+
 // API Endpoints
 export const api = {
   auth: {
-    login: (email, password) => {
+    login: async (email, password) => {
       const deviceDetails = getDeviceDetails();
+      const encryptedEmail = encryptPayload(email);
+      const encryptedPassword = encryptPayload(password);
       return request('/auth/login', {
         method: 'POST',
         body: JSON.stringify({ 
-          email: encryptPayload(email), 
-          password: encryptPayload(password),
+          email: encryptedEmail, 
+          password: encryptedPassword,
           portal_type: 'learner',
           device_type: deviceDetails.device_type,
           device_model: deviceDetails.device_model,
@@ -637,6 +847,13 @@ export const api = {
       });
     },
     signup: (data) => {
+      const acceptedTerms = Boolean(data.acceptedTerms ?? data.accepted_terms);
+      const acceptedPrivacy = Boolean(data.acceptedPrivacy ?? data.accepted_privacy);
+      const fallbackTimestamp = acceptedTerms || acceptedPrivacy ? new Date().toISOString() : null;
+      const termsAcceptedAt = data.termsAcceptedAt || data.terms_accepted_at || (acceptedTerms ? fallbackTimestamp : null);
+      const privacyAcceptedAt = data.privacyAcceptedAt || data.privacy_accepted_at || (acceptedPrivacy ? fallbackTimestamp : null);
+      const acceptedAt = data.acceptedAt || data.accepted_at || termsAcceptedAt || privacyAcceptedAt;
+
       return request('/auth/signup', {
         method: 'POST',
         body: JSON.stringify({ 
@@ -651,7 +868,12 @@ export const api = {
           country_iso: data.country_iso || data.countryIso || 'IN',
           mobile: data.mobile || '0000000000',
           password: data.password,
-          type: data.type
+          type: data.type,
+          accepted_terms: acceptedTerms,
+          accepted_privacy: acceptedPrivacy,
+          terms_accepted_at: termsAcceptedAt,
+          privacy_accepted_at: privacyAcceptedAt,
+          accepted_at: acceptedAt
         }),
       });
     },
@@ -674,13 +896,14 @@ export const api = {
         body: JSON.stringify({ email, formstep: 'forgotPassword' }),
       });
     },
-    resetPassword: (email, newPassword) => {
+    resetPassword: async (email, newPassword) => {
+      const encryptedPassword = encryptPayload(newPassword);
       return request('/auth/reset-password', {
         method: 'POST',
         body: JSON.stringify({ 
           email, 
-          password: encryptPayload(newPassword),
-          newPassword: encryptPayload(newPassword),
+          password: encryptedPassword,
+          newPassword: encryptedPassword,
           formstep: 'vdresetPassword'
         }),
       });
@@ -731,29 +954,11 @@ export const api = {
         })
       });
     },
-    logout: async (logoutType = 1) => {
-      const activeToken = getAccessToken() || getRefreshToken();
-      const deviceDetails = getDeviceDetails();
-      if (activeToken && isValidToken(activeToken)) {
-        try {
-          await request('/logout', {
-            method: 'POST',
-            body: JSON.stringify({ 
-              formStep: 'logout', 
-              logout_type: logoutType,
-              device_type: deviceDetails.device_type,
-              device_model: deviceDetails.device_model,
-              brand: deviceDetails.brand,
-              device_info: deviceDetails.device_info
-            })
-          });
-        } catch (err) {
-          console.error("Backend logout error", err);
-        }
-      }
-      clearTokens();
-      return Promise.resolve();
-    }
+    logout: (logoutType = 1) =>
+      performServerLogout({
+        logoutType,
+        deviceDetails: getDeviceDetails()
+      })
   },
   dashboard: {
     getSuperAdmin: (formstep = 'overview', payload = {}) => {
@@ -1386,6 +1591,28 @@ export const api = {
       return request('/settings', {
         method: 'PUT',
         body: JSON.stringify(settingsData)
+      });
+    }
+  },
+  search: {
+    global: (query, { limit = 5, page = 1, signal } = {}) => {
+      const trimmed = String(query || '').trim();
+      const params = new URLSearchParams({
+        q: trimmed,
+        limit: String(limit),
+        page: String(page)
+      });
+      return request(`/search?${params.toString()}`, {
+        method: 'POST',
+        body: JSON.stringify({
+          q: trimmed,
+          query: trimmed,
+          limit,
+          page,
+          formstep: 'globalSearch',
+          formStep: 'globalSearch'
+        }),
+        signal
       });
     }
   }

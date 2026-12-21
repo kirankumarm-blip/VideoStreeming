@@ -1,6 +1,5 @@
-import React from 'react';
 import App from './App';
-import { isSessionExpired, getCurrentUser } from './services/api';
+import { isSessionExpired, getCurrentUser, SESSION_TTL_MS } from './services/api';
 
 describe('App Component and Authentication Guards', () => {
   beforeEach(() => {
@@ -20,7 +19,7 @@ describe('App Component and Authentication Guards', () => {
   });
 
   test('Active session is recognized by session guards', () => {
-    sessionStorage.setItem('admin_session_expires_at', (Date.now() + 3600000).toString());
+    sessionStorage.setItem('admin_session_expires_at', (Date.now() + SESSION_TTL_MS).toString());
     sessionStorage.setItem('admin_session_user', JSON.stringify({ id: '1', role: 'admin' }));
     expect(isSessionExpired()).toBe(false);
     expect(getCurrentUser()).toEqual({ id: '1', role: 'admin' });

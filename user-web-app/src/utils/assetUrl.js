@@ -4,32 +4,9 @@
  * based on environment configuration (Vite & Webpack/CRA).
  */
 
-export const getAssetBaseUrl = () => {
-  let url = '';
+import { getConfiguredAssetBaseUrl } from './envConfig';
 
-  // 1. Direct Webpack compile-time substitution (CRA DefinePlugin replaces exact identifier)
-  try {
-    url = process.env.REACT_APP_ASSET_BASE_URL || process.env.VITE_ASSET_BASE_URL || '';
-  } catch (e) {}
-
-  // 2. Check Vite environment variable
-  if (!url) {
-    try {
-      // eslint-disable-next-line no-new-func
-      const metaEnv = (new Function("try { return import.meta.env; } catch(e) { return null; }"))();
-      if (metaEnv && (metaEnv.VITE_ASSET_BASE_URL || metaEnv.REACT_APP_ASSET_BASE_URL)) {
-        url = metaEnv.VITE_ASSET_BASE_URL || metaEnv.REACT_APP_ASSET_BASE_URL || '';
-      }
-    } catch (e) {}
-  }
-
-  // 3. Check window runtime override if present
-  if (!url && typeof window !== 'undefined') {
-    url = window.__ASSET_BASE_URL__ || window.REACT_APP_ASSET_BASE_URL || window.VITE_ASSET_BASE_URL || '';
-  }
-
-  return (url || '').trim().replace(/\/+$/, '');
-};
+export const getAssetBaseUrl = () => getConfiguredAssetBaseUrl();
 
 /**
  * Transforms an asset path into a fully qualified environment-based URL.
@@ -67,7 +44,8 @@ export const getAssetUrl = (path, fallbackUrl = '') => {
   }
 
   const baseUrl = getAssetBaseUrl();
-  const cleanPath = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  const normalized = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  const cleanPath = normalized.replace(/^([^?#]+)/, (pathname) => pathname.replace(/\/+/g, '/'));
 
   if (!baseUrl) {
     // If no asset base URL is configured in environment, return relative path
@@ -75,6 +53,53 @@ export const getAssetUrl = (path, fallbackUrl = '') => {
   }
 
   return `${baseUrl}${cleanPath}`;
+};
+
+/**
+ * Resolves a lesson video source from an API video object (or raw URL string)
+ * and optional offline blob URL through a single consistent URL-handling path.
+ * Never substitutes hardcoded sample/fallback media when a URL is missing or invalid.
+ *
+ * @param {object|string|null|undefined} videoOrUrl - API video object or raw video URL.
+ * @param {string} [offlineBlobUrl=''] - Optional offline Blob URL if saved locally.
+ * @returns {string} - Resolved playable URL, or empty string if unavailable/invalid.
+ */
+export const resolveVideoUrl = (videoOrUrl, offlineBlobUrl = '') => {
+  if (typeof offlineBlobUrl === 'string' && offlineBlobUrl.trim()) {
+    const resolvedOffline = getAssetUrl(offlineBlobUrl.trim());
+    if (resolvedOffline) {
+      return resolvedOffline;
+    }
+  }
+
+  let rawUrl = '';
+  if (typeof videoOrUrl === 'string') {
+    rawUrl = videoOrUrl;
+  } else if (videoOrUrl && typeof videoOrUrl === 'object') {
+    rawUrl =
+      videoOrUrl.videoUrl ||
+      videoOrUrl.video_url ||
+      videoOrUrl.streamUrl ||
+      videoOrUrl.stream_url ||
+      videoOrUrl.url ||
+      '';
+  }
+
+  if (typeof rawUrl !== 'string') {
+    return '';
+  }
+
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed === '#' || trimmed === 'null' || trimmed === 'undefined') {
+    return '';
+  }
+
+  // Only allow video data URIs if data: scheme is passed
+  if (/^data:/i.test(trimmed) && !/^data:video\//i.test(trimmed)) {
+    return '';
+  }
+
+  return getAssetUrl(trimmed);
 };
 
 export default getAssetUrl;

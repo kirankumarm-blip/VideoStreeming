@@ -5,6 +5,8 @@
  * safe status code fallbacks, user-friendly message formatting, and structured logging.
  */
 
+import logger from './logger';
+
 /**
  * Generate a unique client correlation ID for request tracing when the server
  * does not supply an X-Request-ID or X-Correlation-ID.
@@ -17,7 +19,7 @@ export const generateCorrelationId = () => {
       return `client-${crypto.randomUUID()}`;
     }
   } catch (e) {
-    // Fall back to pseudo-random string generator
+    logger.warn('crypto.randomUUID failed, falling back to pseudo-random ID:', e);
   }
   const timestamp = Date.now().toString(36);
   const randomPart = Math.random().toString(36).substring(2, 10);
@@ -51,7 +53,7 @@ export const extractRequestId = (response, parsedBody, clientCorrelationId = nul
         return { requestId: headerId.trim(), isServerId: true };
       }
     } catch (e) {
-      // Header extraction error, continue to body
+      logger.warn('Failed to extract request ID from response headers:', e);
     }
   }
 
@@ -235,7 +237,7 @@ export const logFormError = ({ form = 'Form', requestId = 'N/A', status = 'N/A',
       timestamp: new Date().toISOString()
     });
   } catch (e) {
-    // Avoid crashing if console.error is mocked or restricted
+    logger.warn('console.error unavailable while logging form error:', e);
   }
 };
 
@@ -283,7 +285,7 @@ export const handleFormApiError = async (response, error = null, options = {}) =
         }
       }
     } catch (readErr) {
-      // Failed to read response body
+      logger.warn('Failed to read error response body text:', readErr);
     }
   } else if (error) {
     // Caught network or client runtime error

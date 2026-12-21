@@ -8,8 +8,15 @@ export const getBaseUrl = async () => {
 };
 
 export const setBaseUrl = async (url) => {
-  baseUrl = url;
-  await AsyncStorage.setItem('baseUrl', url);
+  if (typeof url !== 'string' || !url.trim()) {
+    throw new Error('Base URL must be a non-empty string');
+  }
+  const trimmed = url.trim();
+  if (!/^https?:\/\//i.test(trimmed)) {
+    throw new Error('Base URL must use http:// or https://');
+  }
+  baseUrl = trimmed.replace(/\/+$/, '');
+  await AsyncStorage.setItem('baseUrl', baseUrl);
 };
 
 export const getAccessToken = async () => AsyncStorage.getItem('accessToken');
@@ -29,6 +36,7 @@ export const getCurrentUser = async () => {
     const user = await AsyncStorage.getItem('user');
     return user ? JSON.parse(user) : null;
   } catch (e) {
+    console.warn('Failed to parse stored user in AsyncStorage:', e.message);
     return null;
   }
 };
@@ -60,7 +68,7 @@ async function request(endpoint, options = {}) {
 
   const activeToken = await getAccessToken();
   if (activeToken) {
-    headers['Authorization'] = `Bearer ${activeToken}`;
+    headers.Authorization = `Bearer ${activeToken}`;
   }
 
   const config = {
@@ -72,7 +80,16 @@ async function request(endpoint, options = {}) {
   // Inject token directly into JSON bodies for n8n compatibility
   let bodyObj = {};
   if (config.body) {
-    bodyObj = typeof config.body === 'string' ? JSON.parse(config.body) : config.body;
+    if (typeof config.body === 'string') {
+      try {
+        bodyObj = JSON.parse(config.body);
+      } catch (parseErr) {
+        console.warn('Failed to parse outgoing request JSON body:', parseErr.message);
+        bodyObj = {};
+      }
+    } else if (typeof config.body === 'object') {
+      bodyObj = config.body;
+    }
   }
   if (activeToken) {
     bodyObj.token = activeToken;
@@ -95,12 +112,16 @@ async function request(endpoint, options = {}) {
         const data = await refreshResponse.json();
         await setTokens(data.accessToken, data.refreshToken);
         
-        headers['Authorization'] = `Bearer ${data.accessToken}`;
+        headers.Authorization = `Bearer ${data.accessToken}`;
         config.headers = headers;
         if (config.body) {
-          let bObj = JSON.parse(config.body);
-          bObj.token = data.accessToken;
-          config.body = JSON.stringify(bObj);
+          try {
+            const bObj = JSON.parse(config.body);
+            bObj.token = data.accessToken;
+            config.body = JSON.stringify(bObj);
+          } catch (retryParseErr) {
+            console.warn('Failed to update retry payload token:', retryParseErr.message);
+          }
         }
         const retryResponse = await fetch(url, config);
         return parseResponse(retryResponse, cleanEndpoint);
@@ -118,11 +139,17 @@ async function request(endpoint, options = {}) {
 
 async function parseResponse(response, cleanEndpoint) {
   if (!response.ok) {
-    const errorData = await response.json().catch(() => ({}));
+    const errorData = await response.json().catch((err) => {
+      console.warn('Failed to parse error JSON response:', err.message);
+      return {};
+    });
     throw new Error(errorData.message || `Request failed with status ${response.status}`);
   }
 
-  const responseData = await response.json().catch(() => ({}));
+  const responseData = await response.json().catch((err) => {
+    console.warn('Failed to parse JSON response:', err.message);
+    return {};
+  });
 
   if (Array.isArray(responseData)) {
     const isList = 

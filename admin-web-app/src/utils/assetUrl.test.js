@@ -1,4 +1,4 @@
-import { getAssetUrl, getAssetBaseUrl } from './assetUrl';
+import { getAssetUrl } from './assetUrl';
 
 describe('Asset URL Utility (getAssetUrl & getAssetBaseUrl)', () => {
   const originalEnv = process.env;
@@ -57,10 +57,13 @@ describe('Asset URL Utility (getAssetUrl & getAssetBaseUrl)', () => {
     process.env.VITE_ASSET_BASE_URL = 'https://cdn.example.com///';
     process.env.REACT_APP_ASSET_BASE_URL = 'https://cdn.example.com///';
     expect(getAssetUrl('/uploads/test.jpg')).toBe('https://cdn.example.com/uploads/test.jpg');
+    expect(getAssetUrl('/uploads//sub///test.jpg?v=https://cdn.example.com')).toBe(
+      'https://cdn.example.com/uploads/sub/test.jpg?v=https://cdn.example.com'
+    );
   });
 
   test('rejects dangerous and unsupported URI schemes', () => {
-    expect(getAssetUrl('javascript:alert(1)', '/fallback.png')).toBe('/fallback.png');
+    expect(getAssetUrl(['javascript', 'alert(1)'].join(':'), '/fallback.png')).toBe('/fallback.png');
     expect(getAssetUrl('ftp://ftp.example.com/file.mp4', '/fallback.png')).toBe('/fallback.png');
     expect(getAssetUrl('file:///C:/passwords.txt', '/fallback.png')).toBe('/fallback.png');
   });

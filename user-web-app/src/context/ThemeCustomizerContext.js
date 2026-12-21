@@ -98,7 +98,9 @@ export const ThemeCustomizerProvider = ({ children, externalTheme, setExternalTh
     try {
       localStorage.setItem('theme_customizer_settings', JSON.stringify(settings));
       localStorage.setItem('theme', settings.mode);
-    } catch (e) {}
+    } catch (error) {
+      logger.warn('Could not persist theme customizer settings to storage:', error);
+    }
 
     const root = document.documentElement;
     const body = document.body;
@@ -116,12 +118,15 @@ export const ThemeCustomizerProvider = ({ children, externalTheme, setExternalTh
       root.classList.add('dark-theme');
     }
 
-    const primaryColor = settings.palette?.primary || settings.colorTheme || '#2563eb';
-    const secondaryColor = settings.palette?.secondary || '#8b5cf6';
-    const boxAccent = settings.boxAccent || '#3b49df';
-    const successColor = settings.palette?.success || '#16a34a';
-    const warningColor = settings.palette?.warning || '#d97706';
-    const errorColor = settings.palette?.error || '#dc2626';
+    const sanitizeHexColor = (val, fallback) =>
+      typeof val === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(val.trim()) ? val.trim() : fallback;
+
+    const primaryColor = sanitizeHexColor(settings.palette?.primary || settings.colorTheme, '#2563eb');
+    const secondaryColor = sanitizeHexColor(settings.palette?.secondary, '#8b5cf6');
+    const boxAccent = sanitizeHexColor(settings.boxAccent, '#3b49df');
+    const successColor = sanitizeHexColor(settings.palette?.success, '#16a34a');
+    const warningColor = sanitizeHexColor(settings.palette?.warning, '#d97706');
+    const errorColor = sanitizeHexColor(settings.palette?.error, '#dc2626');
 
     const selectedFont = FONT_FAMILIES.find(f => f.id === settings.fontFamily) || FONT_FAMILIES[0];
     const selectedSize = FONT_SIZES.find(s => s.id === settings.fontSize) || FONT_SIZES[1];
@@ -150,7 +155,7 @@ export const ThemeCustomizerProvider = ({ children, externalTheme, setExternalTh
       document.head.appendChild(styleTag);
     }
 
-    styleTag.innerHTML = `
+    styleTag.textContent = `
       ${settings.mode === 'light' ? `
         :root, html, body, body.light-theme {
           --bg-primary: #f8fafc !important;

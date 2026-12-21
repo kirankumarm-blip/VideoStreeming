@@ -4,19 +4,22 @@ import {
   getCountries,
   getCountryCallingCode
 } from 'libphonenumber-js';
+import logger from '../utils/logger';
 
 // Safe Flag Emoji Generator from ISO-3166-1 alpha-2 code
 export const getFlagEmoji = (countryCode) => {
-  if (!countryCode || countryCode.length !== 2) return '🌐';
+  if (countryCode?.length !== 2) return '🌐';
   const codePoints = countryCode
     .toUpperCase()
     .split('')
-    .map((char) => 127397 + char.charCodeAt(0));
+    .map((char) => 127397 + char.codePointAt(0));
   return String.fromCodePoint(...codePoints);
 };
 
-// Priority/Popular Countries shown at the top of the list
-const PRIORITY_COUNTRY_CODES = ['IN', 'US', 'GB', 'AE', 'CA', 'AU', 'SG', 'DE', 'SA', 'QA', 'FR', 'JP', 'ZA'];
+// Priority/Popular Countries shown at the top of the list (Set preserves insertion order)
+const PRIORITY_COUNTRY_CODES = new Set(['IN', 'US', 'GB', 'AE', 'CA', 'AU', 'SG', 'DE', 'SA', 'QA', 'FR', 'JP', 'ZA']);
+
+const DEFAULT_COUNTRY = { code: 'IN', dialCode: '+91', name: 'India', flag: '🇮🇳' };
 
 // Shared dial code default mappings
 const CALLING_CODE_DEFAULTS = {
@@ -34,6 +37,7 @@ export const buildCountryList = () => {
   try {
     displayNames = new Intl.DisplayNames(['en'], { type: 'region' });
   } catch (e) {
+    logger.debug('Intl.DisplayNames unavailable:', e);
     displayNames = null;
   }
 
@@ -44,6 +48,7 @@ export const buildCountryList = () => {
       try {
         name = displayNames.of(code) || code;
       } catch (e) {
+        logger.debug('Region display name lookup failed for code:', code, e);
         name = code;
       }
     }
@@ -51,6 +56,7 @@ export const buildCountryList = () => {
     try {
       dialCode = '+' + getCountryCallingCode(code);
     } catch (e) {
+      logger.debug('Dial code lookup failed for code:', code, e);
       dialCode = '';
     }
     return {
@@ -71,7 +77,7 @@ export const buildCountryList = () => {
   });
 
   list.forEach((c) => {
-    if (!PRIORITY_COUNTRY_CODES.includes(c.code)) {
+    if (!PRIORITY_COUNTRY_CODES.has(c.code)) {
       remainingList.push(c);
     }
   });
@@ -104,6 +110,7 @@ export function validateInternationalPhoneNumber(nationalNumber, countryCode = '
   try {
     callingCode = getCountryCallingCode(countryCode);
   } catch (e) {
+    logger.debug('Calling code lookup failed for country:', countryCode, e);
     callingCode = '';
   }
 
@@ -121,10 +128,11 @@ export function validateInternationalPhoneNumber(nationalNumber, countryCode = '
   try {
     phoneNumber = parsePhoneNumberFromString(trimmed, countryCode);
   } catch (e) {
+    logger.debug('Phone number parse error:', e);
     return { isValid: false, error: 'Invalid phone number format' };
   }
 
-  if (!phoneNumber || !phoneNumber.isValid()) {
+  if (!phoneNumber?.isValid()) {
     return {
       isValid: false,
       error: `Please enter a valid phone number for ${countryName}`
@@ -147,6 +155,25 @@ export function validateInternationalPhoneNumber(nationalNumber, countryCode = '
   };
 }
 
+const resolveCountryFromParsedNumber = (parsed, currentCountryCode) => {
+  if (parsed.country) {
+    if (parsed.countryCallingCode) {
+      try {
+        if (getCountryCallingCode(currentCountryCode) === parsed.countryCallingCode) {
+          return currentCountryCode;
+        }
+      } catch (error) {
+        logger.warn('Failed to look up country calling code:', error);
+      }
+    }
+    return parsed.country;
+  }
+  if (parsed.countryCallingCode) {
+    return CALLING_CODE_DEFAULTS[parsed.countryCallingCode] || currentCountryCode;
+  }
+  return currentCountryCode;
+};
+
 /**
  * Detect pasted international number and extract country + national number
  */
@@ -159,36 +186,28 @@ export function parsePastedInternationalNumber(text, currentCountryCode = 'IN') 
     clean = '+' + clean.slice(2);
   }
 
-  if (clean.startsWith('+')) {
-    try {
-      const parsed = parsePhoneNumberFromString(clean);
-      if (parsed) {
-        let country = parsed.country;
-        if (!country && parsed.countryCallingCode) {
-          country = CALLING_CODE_DEFAULTS[parsed.countryCallingCode] || currentCountryCode;
-        } else if (parsed.countryCallingCode) {
-          try {
-            if (getCountryCallingCode(currentCountryCode) === parsed.countryCallingCode) {
-              country = currentCountryCode;
-            }
-          } catch (e) {}
-        }
-        return {
-          countryCode: country || currentCountryCode,
-          callingCode: '+' + parsed.countryCallingCode,
-          nationalNumber: parsed.nationalNumber
-        };
-      }
-    } catch (e) {}
+  if (!clean.startsWith('+')) {
+    return null;
   }
 
-  return null;
+  try {
+    const parsed = parsePhoneNumberFromString(clean);
+    if (!parsed) return null;
+    return {
+      countryCode: resolveCountryFromParsedNumber(parsed, currentCountryCode) || currentCountryCode,
+      callingCode: '+' + parsed.countryCallingCode,
+      nationalNumber: parsed.nationalNumber
+    };
+  } catch (error) {
+    logger.warn('Failed to parse international phone number:', error);
+    return null;
+  }
 }
 
 /**
  * Resolve country object from ISO code or phone number
  */
-export function resolveInitialCountry(countryIso, phoneNumber, defaultCountry = { code: 'IN', dialCode: '+91', name: 'India', flag: '🇮🇳' }) {
+export function resolveInitialCountry(countryIso, phoneNumber, defaultCountry = DEFAULT_COUNTRY) {
   try {
     const countryList = buildCountryList();
     if (countryIso && typeof countryIso === 'string') {
@@ -202,14 +221,14 @@ export function resolveInitialCountry(countryIso, phoneNumber, defaultCountry = 
         if (found) return found;
       }
     }
-  } catch (e) {
-    // fallback
+  } catch (error) {
+    logger.warn('Failed to resolve initial country, using default:', error);
   }
   return defaultCountry;
 }
 
 const InternationalPhoneInput = ({
-  selectedCountry = { code: 'IN', dialCode: '+91', name: 'India', flag: '🇮🇳' },
+  selectedCountry = DEFAULT_COUNTRY,
   onCountryChange,
   value = '',
   onChange,
@@ -264,22 +283,18 @@ const InternationalPhoneInput = ({
 
   // Focus search input on dropdown open
   useEffect(() => {
-    if (isOpen && searchInputRef.current) {
-      setTimeout(() => {
-        if (searchInputRef.current) searchInputRef.current.focus();
-      }, 50);
-    }
+    if (!isOpen || !searchInputRef.current) return undefined;
+    const timer = setTimeout(() => {
+      searchInputRef.current?.focus();
+    }, 50);
+    return () => clearTimeout(timer);
   }, [isOpen]);
 
   const handleSelectCountry = (country) => {
-    if (onCountryChange) {
-      onCountryChange(country);
-    }
+    onCountryChange?.(country);
     setIsOpen(false);
     setSearchQuery('');
-    if (phoneInputRef.current) {
-      phoneInputRef.current.focus();
-    }
+    phoneInputRef.current?.focus();
   };
 
   // Handle typing inside national phone input
@@ -291,17 +306,13 @@ const InternationalPhoneInput = ({
       const detected = parsePastedInternationalNumber(rawVal, selectedCountry.code);
       if (detected) {
         const found = countryData.all.find((c) => c.code === detected.countryCode);
-        if (found && onCountryChange) {
-          onCountryChange(found);
-        }
-        if (onChange) {
-          onChange({
-            target: {
-              name,
-              value: detected.nationalNumber
-            }
-          });
-        }
+        if (found) onCountryChange?.(found);
+        onChange?.({
+          target: {
+            name,
+            value: detected.nationalNumber
+          }
+        });
         return;
       }
     }
@@ -310,37 +321,87 @@ const InternationalPhoneInput = ({
     // Prevent non-phone characters, but never silently truncate valid lengths
     const sanitized = rawVal.replace(/[^0-9\s\-().]/g, '');
 
-    if (onChange) {
-      onChange({
-        target: {
-          name,
-          value: sanitized
-        }
-      });
-    }
+    onChange?.({
+      target: {
+        name,
+        value: sanitized
+      }
+    });
   };
 
   // Handle paste events with international prefix detection
   const handlePaste = (e) => {
-    const pastedText = e.clipboardData ? e.clipboardData.getData('text') : '';
+    const pastedText = e.clipboardData?.getData('text') || '';
     if (!pastedText) return;
 
     const detected = parsePastedInternationalNumber(pastedText, selectedCountry.code);
     if (detected) {
       e.preventDefault();
       const found = countryData.all.find((c) => c.code === detected.countryCode);
-      if (found && onCountryChange) {
-        onCountryChange(found);
-      }
-      if (onChange) {
-        onChange({
-          target: {
-            name,
-            value: detected.nationalNumber
-          }
-        });
-      }
+      if (found) onCountryChange?.(found);
+      onChange?.({
+        target: {
+          name,
+          value: detected.nationalNumber
+        }
+      });
     }
+  };
+
+  const renderCountryOption = (country, keyPrefix) => {
+    const isSelected = selectedCountry.code === country.code;
+    return (
+      <button
+        type="button"
+        key={`${keyPrefix}-${country.code}`}
+        onClick={() => handleSelectCountry(country)}
+        className={`intl-country-item ${isSelected ? 'selected' : ''}`}
+        style={{
+          width: 'calc(100% - 12px)',
+          background: 'transparent',
+          border: 'none',
+          textAlign: 'left',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          padding: '8px 10px',
+          cursor: 'pointer'
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+          <span style={{ fontSize: '18px', lineHeight: 1 }}>{country.flag}</span>
+          <span
+            className="country-name"
+            style={{
+              fontSize: '14px',
+              fontWeight: isSelected ? 600 : 400
+            }}
+          >
+            {country.name}
+          </span>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <span
+            className="dial-code"
+            style={{
+              fontSize: '13px',
+              fontWeight: 500
+            }}
+          >
+            {country.dialCode}
+          </span>
+          {isSelected && (
+            <i
+              className="fa-solid fa-check"
+              style={{
+                fontSize: '11px',
+                color: 'var(--accent-secondary, #7c3aed)'
+              }}
+            />
+          )}
+        </div>
+      </button>
+    );
   };
 
   return (
@@ -554,56 +615,7 @@ const InternationalPhoneInput = ({
                           Popular Countries
                         </div>
                       )}
-                      {filteredCountries.priority.map((country) => {
-                        const isSelected = selectedCountry.code === country.code;
-                        return (
-                          <div
-                            key={'p-' + country.code}
-                            onClick={() => handleSelectCountry(country)}
-                            className={`intl-country-item ${isSelected ? 'selected' : ''}`}
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              padding: '8px 10px',
-                              cursor: 'pointer'
-                            }}
-                          >
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                              <span style={{ fontSize: '18px', lineHeight: 1 }}>{country.flag}</span>
-                              <span
-                                className="country-name"
-                                style={{
-                                  fontSize: '14px',
-                                  fontWeight: isSelected ? 600 : 400
-                                }}
-                              >
-                                {country.name}
-                              </span>
-                            </div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                              <span
-                                className="dial-code"
-                                style={{
-                                  fontSize: '13px',
-                                  fontWeight: 500
-                                }}
-                              >
-                                {country.dialCode}
-                              </span>
-                              {isSelected && (
-                                <i
-                                  className="fa-solid fa-check"
-                                  style={{
-                                    fontSize: '11px',
-                                    color: 'var(--accent-secondary, #7c3aed)'
-                                  }}
-                                />
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
+                      {filteredCountries.priority.map((country) => renderCountryOption(country, 'p'))}
                     </div>
                   )}
 
@@ -626,56 +638,7 @@ const InternationalPhoneInput = ({
                           All Countries
                         </div>
                       )}
-                      {filteredCountries.remaining.map((country) => {
-                        const isSelected = selectedCountry.code === country.code;
-                        return (
-                          <div
-                            key={'r-' + country.code}
-                            onClick={() => handleSelectCountry(country)}
-                            className={`intl-country-item ${isSelected ? 'selected' : ''}`}
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              padding: '8px 10px',
-                              cursor: 'pointer'
-                            }}
-                          >
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                              <span style={{ fontSize: '18px', lineHeight: 1 }}>{country.flag}</span>
-                              <span
-                                className="country-name"
-                                style={{
-                                  fontSize: '14px',
-                                  fontWeight: isSelected ? 600 : 400
-                                }}
-                              >
-                                {country.name}
-                              </span>
-                            </div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                              <span
-                                className="dial-code"
-                                style={{
-                                  fontSize: '13px',
-                                  fontWeight: 500
-                                }}
-                              >
-                                {country.dialCode}
-                              </span>
-                              {isSelected && (
-                                <i
-                                  className="fa-solid fa-check"
-                                  style={{
-                                    fontSize: '11px',
-                                    color: 'var(--accent-secondary, #7c3aed)'
-                                  }}
-                                />
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
+                      {filteredCountries.remaining.map((country) => renderCountryOption(country, 'r'))}
                     </div>
                   )}
                 </>

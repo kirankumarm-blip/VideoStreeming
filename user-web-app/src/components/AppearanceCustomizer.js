@@ -224,12 +224,13 @@ export const AppearancePopover = ({ anchorRef }) => {
           Box accent
         </div>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(8, 1fr)', gap: '6px' }}>
-          {BOX_ACCENTS.map((color, idx) => {
+          {BOX_ACCENTS.map((color) => {
             const isSelected = (settings.boxAccent || '').toLowerCase() === color.toLowerCase();
             return (
               <button
-                key={idx}
+                key={color}
                 type="button"
+                aria-label={`Box accent ${color}`}
                 onClick={() => updateSetting('boxAccent', color)}
                 style={{
                   height: '32px',
@@ -329,7 +330,25 @@ export const AppearancePopover = ({ anchorRef }) => {
             <span style={{ color: 'var(--text-secondary)' }}>#</span> Screen IDs
           </div>
           {/* iOS-Style Toggle Switch */}
-          <label style={{ position: 'relative', display: 'inline-block', width: '42px', height: '24px', cursor: 'pointer' }}>
+          <label
+            aria-label="Toggle Screen IDs"
+            style={{ position: 'relative', display: 'inline-block', width: '42px', height: '24px', cursor: 'pointer' }}
+          >
+            <span
+              style={{
+                position: 'absolute',
+                width: '1px',
+                height: '1px',
+                padding: 0,
+                margin: '-1px',
+                overflow: 'hidden',
+                clip: 'rect(0, 0, 0, 0)',
+                whiteSpace: 'nowrap',
+                border: 0
+              }}
+            >
+              Toggle Screen IDs
+            </span>
             <input
               type="checkbox"
               checked={Boolean(settings.screenIds)}
@@ -424,7 +443,9 @@ export const ThemeCustomizerDrawer = () => {
   return (
     <>
       {/* Backdrop overlay */}
-      <div
+      <button
+        type="button"
+        aria-label="Close theme customizer"
         onClick={() => setIsFullDrawerOpen(false)}
         style={{
           position: 'fixed',
@@ -432,9 +453,14 @@ export const ThemeCustomizerDrawer = () => {
           left: 0,
           right: 0,
           bottom: 0,
+          width: '100%',
+          height: '100%',
+          padding: 0,
+          border: 'none',
           background: 'rgba(0, 0, 0, 0.45)',
           backdropFilter: 'blur(4px)',
           zIndex: 3500,
+          cursor: 'pointer',
           animation: 'fadeIn 0.2s ease-out'
         }}
       />
@@ -640,12 +666,13 @@ export const ThemeCustomizerDrawer = () => {
               Box / surface accent
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(8, 1fr)', gap: '6px' }}>
-              {BOX_ACCENTS.map((color, idx) => {
+              {BOX_ACCENTS.map((color) => {
                 const isSelected = (settings.boxAccent || '').toLowerCase() === color.toLowerCase();
                 return (
                   <button
-                    key={idx}
+                    key={color}
                     type="button"
+                    aria-label={`Box surface accent ${color}`}
                     onClick={() => updateSetting('boxAccent', color)}
                     style={{
                       height: '36px',
@@ -684,145 +711,41 @@ export const ThemeCustomizerDrawer = () => {
               PALETTE COLOURS
             </div>
 
-            {/* Primary */}
-            <div style={{ marginBottom: '16px' }}>
-              <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '8px' }}>
-                Primary
+            {[
+              { key: 'primary', label: 'Primary' },
+              { key: 'secondary', label: 'Secondary' },
+              { key: 'success', label: 'Success' },
+              { key: 'warning', label: 'Warning' },
+              { key: 'error', label: 'Error' }
+            ].map(({ key, label }) => (
+              <div key={key} style={{ marginBottom: '16px' }}>
+                <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '8px' }}>
+                  {label}
+                </div>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  {PALETTE_OPTIONS[key].map((col) => {
+                    const isSelected = (settings.palette?.[key] || '').toLowerCase() === col.toLowerCase();
+                    return (
+                      <button
+                        key={`${key}-${col}`}
+                        type="button"
+                        aria-label={`${label} colour ${col}`}
+                        onClick={() => updatePaletteColor(key, col)}
+                        style={{
+                          width: '34px',
+                          height: '34px',
+                          borderRadius: '8px',
+                          background: col,
+                          border: isSelected ? '2px solid #ffffff' : 'none',
+                          boxShadow: isSelected ? `0 0 0 2px ${col}` : 'none',
+                          cursor: 'pointer'
+                        }}
+                      />
+                    );
+                  })}
+                </div>
               </div>
-              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                {PALETTE_OPTIONS.primary.map((col, idx) => {
-                  const isSelected = (settings.palette?.primary || '').toLowerCase() === col.toLowerCase();
-                  return (
-                    <button
-                      key={idx}
-                      type="button"
-                      onClick={() => updatePaletteColor('primary', col)}
-                      style={{
-                        width: '34px',
-                        height: '34px',
-                        borderRadius: '8px',
-                        background: col,
-                        border: isSelected ? '2px solid #ffffff' : 'none',
-                        boxShadow: isSelected ? `0 0 0 2px ${col}` : 'none',
-                        cursor: 'pointer'
-                      }}
-                    />
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Secondary */}
-            <div style={{ marginBottom: '16px' }}>
-              <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '8px' }}>
-                Secondary
-              </div>
-              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                {PALETTE_OPTIONS.secondary.map((col, idx) => {
-                  const isSelected = (settings.palette?.secondary || '').toLowerCase() === col.toLowerCase();
-                  return (
-                    <button
-                      key={idx}
-                      type="button"
-                      onClick={() => updatePaletteColor('secondary', col)}
-                      style={{
-                        width: '34px',
-                        height: '34px',
-                        borderRadius: '8px',
-                        background: col,
-                        border: isSelected ? '2px solid #ffffff' : 'none',
-                        boxShadow: isSelected ? `0 0 0 2px ${col}` : 'none',
-                        cursor: 'pointer'
-                      }}
-                    />
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Success */}
-            <div style={{ marginBottom: '16px' }}>
-              <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '8px' }}>
-                Success
-              </div>
-              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                {PALETTE_OPTIONS.success.map((col, idx) => {
-                  const isSelected = (settings.palette?.success || '').toLowerCase() === col.toLowerCase();
-                  return (
-                    <button
-                      key={idx}
-                      type="button"
-                      onClick={() => updatePaletteColor('success', col)}
-                      style={{
-                        width: '34px',
-                        height: '34px',
-                        borderRadius: '8px',
-                        background: col,
-                        border: isSelected ? '2px solid #ffffff' : 'none',
-                        boxShadow: isSelected ? `0 0 0 2px ${col}` : 'none',
-                        cursor: 'pointer'
-                      }}
-                    />
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Warning */}
-            <div style={{ marginBottom: '16px' }}>
-              <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '8px' }}>
-                Warning
-              </div>
-              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                {PALETTE_OPTIONS.warning.map((col, idx) => {
-                  const isSelected = (settings.palette?.warning || '').toLowerCase() === col.toLowerCase();
-                  return (
-                    <button
-                      key={idx}
-                      type="button"
-                      onClick={() => updatePaletteColor('warning', col)}
-                      style={{
-                        width: '34px',
-                        height: '34px',
-                        borderRadius: '8px',
-                        background: col,
-                        border: isSelected ? '2px solid #ffffff' : 'none',
-                        boxShadow: isSelected ? `0 0 0 2px ${col}` : 'none',
-                        cursor: 'pointer'
-                      }}
-                    />
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Error */}
-            <div style={{ marginBottom: '16px' }}>
-              <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '8px' }}>
-                Error
-              </div>
-              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                {PALETTE_OPTIONS.error.map((col, idx) => {
-                  const isSelected = (settings.palette?.error || '').toLowerCase() === col.toLowerCase();
-                  return (
-                    <button
-                      key={idx}
-                      type="button"
-                      onClick={() => updatePaletteColor('error', col)}
-                      style={{
-                        width: '34px',
-                        height: '34px',
-                        borderRadius: '8px',
-                        background: col,
-                        border: isSelected ? '2px solid #ffffff' : 'none',
-                        boxShadow: isSelected ? `0 0 0 2px ${col}` : 'none',
-                        cursor: 'pointer'
-                      }}
-                    />
-                  );
-                })}
-              </div>
-            </div>
+            ))}
           </div>
 
           <div style={{ height: '1px', background: 'var(--border-color)', margin: '4px 0' }} />

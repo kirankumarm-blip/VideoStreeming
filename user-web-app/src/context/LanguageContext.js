@@ -1,4 +1,4 @@
-import React, { createContext, useState, useContext, useEffect } from 'react';
+import React, { createContext, useState, useContext } from 'react';
 
 const LanguageContext = createContext();
 
@@ -112,7 +112,7 @@ const translations = {
     'watch.copyTranscript': 'Copy',
     'watch.transcriptCopied': 'Copied!',
     'watch.searchTranscript': 'Search transcript...',
-    'watch.noTranscript': 'No transcript available for this lesson.',
+    'watch.noTranscript': 'Transcript is not available for this lesson.',
     'watch.fullscreen': 'Fullscreen',
     'watch.download': 'Download',
     'watch.watchLater': 'Watch Later',

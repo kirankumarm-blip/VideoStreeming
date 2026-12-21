@@ -1,11 +1,10 @@
 import React from 'react';
-import { useNavigate, useLocation } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 
 const Unauthorized = () => {
   const navigate = useNavigate();
-  const location = useLocation();
-  const { user, role, roleLabel, isSuperAdmin, logout } = useAuth();
+  const { user, isSuperAdmin, logout } = useAuth();
 
   const handleReturnDashboard = () => {
     if (isSuperAdmin) {
@@ -14,8 +13,6 @@ const Unauthorized = () => {
       navigate('/admin', { replace: true });
     }
   };
-
-  const attemptedRoles = location.state?.attemptedRoles;
 
   return (
     <div
@@ -97,7 +94,7 @@ const Unauthorized = () => {
             margin: '0 0 24px',
           }}
         >
-          You do not have the required administrative permissions to access this page.
+          You do not have permission to access this page.
         </p>
 
         {/* Account Info Pill */}
@@ -112,35 +109,12 @@ const Unauthorized = () => {
               marginBottom: '28px',
             }}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <span style={{ color: '#6b7280', fontSize: '13px' }}>Signed in as:</span>
               <span style={{ color: '#e5e7eb', fontSize: '13px', fontWeight: '600' }}>
-                {user.name || user.email || 'Admin User'}
+                {user.name || user.email || 'Account User'}
               </span>
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: attemptedRoles ? '8px' : '0' }}>
-              <span style={{ color: '#6b7280', fontSize: '13px' }}>Current Role:</span>
-              <span
-                style={{
-                  color: '#38bdf8',
-                  fontSize: '12px',
-                  fontWeight: '600',
-                  background: 'rgba(56, 189, 248, 0.1)',
-                  padding: '2px 8px',
-                  borderRadius: '6px',
-                }}
-              >
-                {roleLabel || role || 'User'}
-              </span>
-            </div>
-            {attemptedRoles && (
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span style={{ color: '#6b7280', fontSize: '13px' }}>Required Role:</span>
-                <span style={{ color: '#f59e0b', fontSize: '12px', fontWeight: '600' }}>
-                  {attemptedRoles.map(r => r.replace('_', ' ').toUpperCase()).join(' or ')}
-                </span>
-              </div>
-            )}
           </div>
         )}
 
