@@ -6,7 +6,7 @@
 
 export const POSTAL_CODE_PATTERNS = {
   IN: {
-    pattern: /^[1-9][0-9]{5}$/,
+    pattern: /^[1-9]\d{5}$/,
     format: '6 digits (e.g. 560001)',
     example: '560001',
     placeholder: '6-digit PIN code'
@@ -18,13 +18,13 @@ export const POSTAL_CODE_PATTERNS = {
     placeholder: '5-digit ZIP (e.g. 90210)'
   },
   GB: {
-    pattern: /^[A-Z]{1,2}[0-9][A-Z0-9]?\s?[0-9][A-Z]{2}$/i,
+    pattern: /^[A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2}$/i,
     format: 'UK format (e.g. SW1A 1AA)',
     example: 'SW1A 1AA',
     placeholder: 'UK postal code (e.g. SW1A 1AA)'
   },
   CA: {
-    pattern: /^[A-CEGHJ-NPR-TVXY][0-9][A-CEGHJ-NPR-TV-Z]\s?[0-9][A-CEGHJ-NPR-TV-Z][0-9]$/i,
+    pattern: /^[A-CEGHJ-NPR-TVXY]\d[A-CEGHJ-NPR-TV-Z]\s?\d[A-CEGHJ-NPR-TV-Z]\d$/i,
     format: 'Canadian format (e.g. K1A 0B1)',
     example: 'K1A 0B1',
     placeholder: 'Canadian postal code (e.g. K1A 0B1)'
@@ -111,7 +111,7 @@ const GENERAL_POSTAL_REGEX = /^[A-Z0-9\s-]{3,10}$/i;
 export function getPostalCodePlaceholder(countryCode = 'IN') {
   const upperCode = (countryCode || 'IN').toUpperCase();
   const rule = POSTAL_CODE_PATTERNS[upperCode];
-  if (rule && rule.placeholder) {
+  if (rule?.placeholder) {
     return rule.placeholder;
   }
   return 'Enter postal code';

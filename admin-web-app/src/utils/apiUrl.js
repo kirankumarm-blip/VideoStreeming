@@ -19,6 +19,14 @@ export const ALLOWED_ORIGINS = Object.freeze([
   'http://127.0.0.1:5050'
 ]);
 
+const stripTrailingSlashes = (value) => {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '/') {
+    end -= 1;
+  }
+  return value.slice(0, end);
+};
+
 /**
  * Validates that a configured API URL parses cleanly and belongs to ALLOWED_ORIGINS.
  * @param {string} url - Candidate API base URL.
@@ -45,7 +53,7 @@ export const validateApiOrigin = (url) => {
     throw new Error('Invalid API origin');
   }
 
-  return trimmed.replace(/\/+$/, '');
+  return stripTrailingSlashes(trimmed);
 };
 
 export const getApiBaseUrl = () => {

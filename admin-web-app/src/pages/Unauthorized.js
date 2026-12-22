@@ -137,8 +137,8 @@ const Unauthorized = () => {
               boxShadow: '0 4px 12px rgba(229, 9, 20, 0.3)',
             }}
           >
-            <i className="fa-solid fa-arrow-left" />
-            Back to Dashboard
+            <i className="fa-solid fa-arrow-left" aria-hidden="true" />
+            <span>Back to Dashboard</span>
           </button>
           <button
             onClick={logout}

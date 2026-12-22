@@ -103,11 +103,11 @@ export const AuthProvider = ({ children }) => {
       const result = await verifySession();
       if (!shouldUpdate()) return result || { valid: false };
 
-      if (result && result.valid && result.user && !isSessionExpired()) {
+      if (result?.valid && result?.user && !isSessionExpired()) {
         dispatch({ type: 'LOGIN_SUCCESS', payload: { user: result.user } });
         return result;
       }
-      if (result && result.offline) {
+      if (result?.offline) {
         dispatch({ type: 'SESSION_OFFLINE', payload: { message: result.message } });
         return result;
       }
@@ -174,7 +174,7 @@ export const AuthProvider = ({ children }) => {
   const logout = useCallback(async () => {
     let result = { success: true };
     try {
-      if (api && api.auth && typeof api.auth.logout === 'function') {
+      if (typeof api?.auth?.logout === 'function') {
         result = (await api.auth.logout(1)) || { success: true };
       }
     } catch (error) {

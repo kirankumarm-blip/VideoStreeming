@@ -7,29 +7,48 @@
  * 3. Incase of troubleshooting in UAT/Staging, debug logging can be activated with localStorage.setItem('ENABLE_DEBUG_LOGGER', 'true').
  */
 
-const SENSITIVE_KEY_REGEX = /^(token|access_?token|refresh_?token|auth(orization)?|password|passwd|secret|otp|pin|credentials?|credit_?card|card_?number|cvv|jwt|private_?key)$/i;
+const SENSITIVE_KEYS = new Set([
+  'token',
+  'accesstoken',
+  'access_token',
+  'refreshtoken',
+  'refresh_token',
+  'auth',
+  'authorization',
+  'password',
+  'passwd',
+  'secret',
+  'otp',
+  'pin',
+  'credential',
+  'credentials',
+  'creditcard',
+  'credit_card',
+  'cardnumber',
+  'card_number',
+  'cvv',
+  'jwt',
+  'privatekey',
+  'private_key'
+]);
 const JWT_REGEX = /eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+/g;
-const BEARER_REGEX = /Bearer\s+[a-zA-Z0-9._~+/-]+=*/gi;
+const BEARER_REGEX = /Bearer\s+[a-z0-9._~+/-]+=*/gi;
+
+const isSensitiveKey = (key) => SENSITIVE_KEYS.has(String(key).toLowerCase());
+
+const sanitizeStringValue = (text) =>
+  text.replace(JWT_REGEX, '[REDACTED_JWT]').replace(BEARER_REGEX, 'Bearer [REDACTED]');
+
+const isPlainObject = (val) => typeof val === 'object' && val !== null && !Array.isArray(val) && !(val instanceof Error);
 
 /**
  * Redacts sensitive tokens, headers, and object keys recursively.
  */
 export const sanitizeForLog = (item, depth = 0, seen = new WeakSet()) => {
-  if (item === null || item === undefined) {
-    return item;
-  }
+  if (item === null || item === undefined) return item;
+  if (typeof item === 'string') return sanitizeStringValue(item);
+  if (typeof item !== 'object') return item;
 
-  if (typeof item === 'string') {
-    let sanitized = item.replace(JWT_REGEX, '[REDACTED_JWT]');
-    sanitized = sanitized.replace(BEARER_REGEX, 'Bearer [REDACTED]');
-    return sanitized;
-  }
-
-  if (typeof item !== 'object') {
-    return item;
-  }
-
-  // Handle Error instances
   if (item instanceof Error) {
     const sanitizedError = new Error(sanitizeForLog(item.message, depth + 1, seen));
     sanitizedError.name = item.name;
@@ -39,29 +58,23 @@ export const sanitizeForLog = (item, depth = 0, seen = new WeakSet()) => {
     return sanitizedError;
   }
 
-  // Guard against circular references and deep recursion
   if (depth > 6 || seen.has(item)) {
     return '[Circular/MaxDepth]';
   }
   seen.add(item);
 
   if (Array.isArray(item)) {
-    return item.map(entry => sanitizeForLog(entry, depth + 1, seen));
+    return item.map((entry) => sanitizeForLog(entry, depth + 1, seen));
   }
 
   const sanitizedObj = {};
   for (const [key, val] of Object.entries(item)) {
-    if (SENSITIVE_KEY_REGEX.test(key)) {
-      if (typeof val === 'object' && val !== null && !Array.isArray(val) && !(val instanceof Error)) {
-        sanitizedObj[key] = sanitizeForLog(val, depth + 1, seen);
-      } else {
-        sanitizedObj[key] = '[REDACTED]';
-      }
+    if (isSensitiveKey(key) && !isPlainObject(val)) {
+      sanitizedObj[key] = '[REDACTED]';
     } else {
       sanitizedObj[key] = sanitizeForLog(val, depth + 1, seen);
     }
   }
-
   return sanitizedObj;
 };
 
@@ -104,28 +117,28 @@ export const logger = {
   log: (...args) => {
     if (shouldLog('log')) {
       const sanitized = args.map(arg => sanitizeForLog(arg));
-      console.log.apply(console, sanitized);
+      console.log(...sanitized);
     }
   },
 
   info: (...args) => {
     if (shouldLog('info')) {
       const sanitized = args.map(arg => sanitizeForLog(arg));
-      console.info.apply(console, sanitized);
+      console.info(...sanitized);
     }
   },
 
   warn: (...args) => {
     if (shouldLog('warn')) {
       const sanitized = args.map(arg => sanitizeForLog(arg));
-      console.warn.apply(console, sanitized);
+      console.warn(...sanitized);
     }
   },
 
   error: (...args) => {
     if (shouldLog('error')) {
       const sanitized = args.map(arg => sanitizeForLog(arg));
-      console.error.apply(console, sanitized);
+      console.error(...sanitized);
     }
   }
 };

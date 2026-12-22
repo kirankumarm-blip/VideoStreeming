@@ -5,35 +5,39 @@
  */
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const FORMATTED_DATE_REGEX = /^\d{1,2}\s+[a-z]{3}\s+\d{4}$/i;
+const FORMATTED_DATETIME_REGEX = /^\d{1,2}\s+[a-z]{3}\s+\d{4},\s+\d{1,2}:\d{2}(?:\s*(?:am|pm))?$/i;
+const MISSING_DATE_VALUES = new Set(['N/A', 'null', 'undefined', 'None']);
+
+const isAlreadyFormattedDate = (trimmed) =>
+  FORMATTED_DATE_REGEX.test(trimmed) || FORMATTED_DATETIME_REGEX.test(trimmed);
+
+const parseDateInput = (input) => {
+  if (input instanceof Date) return input;
+  if (typeof input === 'number') return new Date(input);
+  if (typeof input !== 'string') return null;
+
+  const num = Number(input);
+  const isNumericTimestamp =
+    !Number.isNaN(num) && input.length >= 10 && !input.includes('-') && !input.includes('/') && !input.includes(':');
+  return new Date(isNumericTimestamp ? num : input);
+};
 
 export function formatDate(input, options = {}) {
-  if (!input || input === 'N/A' || input === 'null' || input === 'undefined' || input === 'None') {
+  if (!input || MISSING_DATE_VALUES.has(input)) {
     return 'N/A';
   }
 
   // If already formatted like "23 Nov 2026, 08:22 AM" or "23 Nov 2026"
   if (typeof input === 'string') {
     const trimmed = input.trim();
-    if (/^\d{1,2}\s+[A-Za-z]{3}\s+\d{4}(,\s+\d{1,2}:\d{2}(\s*(AM|PM))?)?$/i.test(trimmed)) {
+    if (isAlreadyFormattedDate(trimmed)) {
       return trimmed;
     }
   }
 
-  let d;
-  if (input instanceof Date) {
-    d = input;
-  } else if (typeof input === 'number') {
-    d = new Date(input);
-  } else if (typeof input === 'string') {
-    const num = Number(input);
-    if (!isNaN(num) && input.length >= 10 && !input.includes('-') && !input.includes('/') && !input.includes(':')) {
-      d = new Date(num);
-    } else {
-      d = new Date(input);
-    }
-  }
-
-  if (!d || isNaN(d.getTime())) {
+  const d = parseDateInput(input);
+  if (!d || Number.isNaN(d.getTime())) {
     return String(input || 'N/A');
   }
 
@@ -50,12 +54,11 @@ export function formatDate(input, options = {}) {
     return `${day} ${month} ${year}`;
   }
 
-  let hours = d.getHours();
+  const rawHours = d.getHours();
   const minutes = String(d.getMinutes()).padStart(2, '0');
-  const ampm = hours >= 12 ? 'PM' : 'AM';
-  hours = hours % 12;
-  hours = hours ? hours : 12;
-  const hoursStr = String(hours).padStart(2, '0');
+  const ampm = rawHours >= 12 ? 'PM' : 'AM';
+  const hours12 = (rawHours % 12) || 12;
+  const hoursStr = String(hours12).padStart(2, '0');
 
   return `${day} ${month} ${year}, ${hoursStr}:${minutes} ${ampm}`;
 }
@@ -63,13 +66,12 @@ export function formatDate(input, options = {}) {
 export function formatTime(input) {
   if (!input) return '';
   const d = new Date(input);
-  if (isNaN(d.getTime())) return String(input);
-  let hours = d.getHours();
+  if (Number.isNaN(d.getTime())) return String(input);
+  const rawHours = d.getHours();
   const minutes = String(d.getMinutes()).padStart(2, '0');
-  const ampm = hours >= 12 ? 'PM' : 'AM';
-  hours = hours % 12;
-  hours = hours ? hours : 12;
-  const hoursStr = String(hours).padStart(2, '0');
+  const ampm = rawHours >= 12 ? 'PM' : 'AM';
+  const hours12 = (rawHours % 12) || 12;
+  const hoursStr = String(hours12).padStart(2, '0');
   return `${hoursStr}:${minutes} ${ampm}`;
 }
 
@@ -82,11 +84,11 @@ export function isValidDob(dobStr) {
   try {
     if (!dobStr || typeof dobStr !== 'string') return false;
     const trimmed = dobStr.trim();
-    const match = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})(?:T.*)?$/);
+    const match = /^(\d{4})-(\d{2})-(\d{2})(?:T.*)?$/.exec(trimmed);
     if (!match) return false;
-    const year = parseInt(match[1], 10);
-    const month = parseInt(match[2], 10);
-    const day = parseInt(match[3], 10);
+    const year = Number.parseInt(match[1], 10);
+    const month = Number.parseInt(match[2], 10);
+    const day = Number.parseInt(match[3], 10);
     if (year < 1900) return false;
     const now = new Date();
     if (year > now.getFullYear()) return false;
@@ -98,6 +100,7 @@ export function isValidDob(dobStr) {
     if (dateObj > today) return false;
     return true;
   } catch (e) {
+    // Unexpected parsing or calendar check errors mean the DOB input is invalid
     return false;
   }
 }

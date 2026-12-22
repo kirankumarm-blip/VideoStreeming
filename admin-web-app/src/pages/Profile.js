@@ -5,6 +5,7 @@ import PaginatedTable from '../components/PaginatedTable';
 import { getAssetUrl } from '../utils/assetUrl';
 import { formatDate } from '../utils/dateFormatter';
 import { validatePassword } from '../utils/passwordPolicy';
+import logger from '../utils/logger';
 
 const Profile = () => {
   const { t } = useLanguage();
@@ -91,6 +92,7 @@ const Profile = () => {
               const flagged = analyzePixels(ctx, 80, 80);
               resolve(flagged);
             } catch (err) {
+              logger.warn('Image moderation pixel scan skipped:', err);
               resolve(false);
             }
           };
@@ -139,6 +141,7 @@ const Profile = () => {
             const flagged = analyzePixels(ctx, 80, 80);
             resolve(flagged);
           } catch (err) {
+            logger.warn('Video moderation pixel scan skipped:', err);
             resolve(false);
           } finally {
             URL.revokeObjectURL(objectUrl);
@@ -172,7 +175,7 @@ const Profile = () => {
   const [confirmPassword, setConfirmPassword] = useState('');
 
   useEffect(() => {
-    fetchProfile();
+    void fetchProfile();
   }, []);
 
   const fetchProfile = async () => {
@@ -183,6 +186,7 @@ const Profile = () => {
       setName(data.name);
       setMobile(data.mobile);
     } catch (e) {
+      logger.error('Failed to load profile details:', e);
       setError('Failed to load profile details');
     } finally {
       setLoading(false);
@@ -220,7 +224,7 @@ const Profile = () => {
         });
       }
 
-      fetchProfile();
+      await fetchProfile();
     } catch (err) {
       setError(err.message || 'Failed to update profile');
     }
@@ -492,7 +496,7 @@ const Profile = () => {
               alignItems: 'center',
               marginBottom: '20px'
             }}>
-              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#f5222d" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round">
+              <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#f5222d" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round">
                 <line x1="18" y1="6" x2="6" y2="18" />
                 <line x1="6" y1="6" x2="18" y2="18" />
               </svg>

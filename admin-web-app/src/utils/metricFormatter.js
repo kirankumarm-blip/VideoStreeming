@@ -22,7 +22,7 @@ export const formatMetricValue = (value, options = {}) => {
 
   const num = typeof value === 'number' ? value : Number(value);
 
-  if (isNaN(num) || !isFinite(num)) {
+  if (Number.isNaN(num) || !Number.isFinite(num)) {
     return unavailable;
   }
 
@@ -35,7 +35,7 @@ export const isMetricAvailable = (value) => {
     return false;
   }
   const num = typeof value === 'number' ? value : Number(value);
-  return !isNaN(num) && isFinite(num);
+  return !Number.isNaN(num) && Number.isFinite(num);
 };
 
 export const getMetricNumber = (value, fallback = 0) => {
@@ -43,5 +43,5 @@ export const getMetricNumber = (value, fallback = 0) => {
     return fallback;
   }
   const num = typeof value === 'number' ? value : Number(value);
-  return isNaN(num) || !isFinite(num) ? fallback : num;
+  return Number.isNaN(num) || !Number.isFinite(num) ? fallback : num;
 };

@@ -8,11 +8,124 @@ import logoImg from '../assets/logo.png';
 import logger from '../utils/logger';
 import { validatePassword } from '../utils/passwordPolicy';
 
+const unwrapAuthPayload = (rawResponse) => {
+  const row = Array.isArray(rawResponse) ? (rawResponse[0] || {}) : (rawResponse || {});
+  if (row && typeof row === 'object' && 'json' in row) {
+    return row.json;
+  }
+  return row;
+};
+
+const pickFirstValidToken = (candidates) => {
+  for (const candidate of candidates) {
+    if (isValidToken(candidate)) {
+      return candidate.trim();
+    }
+  }
+  return null;
+};
+
+const resolveOtpTokens = (resData, loginData) => {
+  let accessToken = pickFirstValidToken([resData.accessToken, loginData.accessToken, resData.jwt, loginData.jwt]);
+  let refreshToken = pickFirstValidToken([resData.token, resData.refreshToken, loginData.token, loginData.refreshToken]);
+  if (!accessToken && refreshToken) accessToken = refreshToken;
+  if (!refreshToken && accessToken) refreshToken = accessToken;
+  return { accessToken, refreshToken };
+};
+
+const clearTransientAuthStorage = (includePasswordAndTokens) => {
+  const keys = [
+    'accessToken',
+    'refreshToken',
+    'admin_accessToken',
+    'admin_refreshToken',
+    'user',
+    'admin_user',
+    'lastUserActivity'
+  ];
+  for (const key of keys) {
+    localStorage.removeItem(key);
+  }
+  if (includePasswordAndTokens) {
+    localStorage.removeItem('rememberedPassword');
+    sessionStorage.removeItem('rememberedPassword');
+  }
+};
+
+const classifyUserRole = (rawRole) => {
+  const strRole = String(rawRole || '').trim().toLowerCase();
+  const isSuperAdmin = rawRole === 1 || rawRole === '1' || strRole === 'super_admin' || strRole === 'superadmin';
+  const isAuthorAdmin = rawRole === 4 || rawRole === '4' || strRole === '4' || strRole === 'author_admin' || strRole === 'author admin';
+  const isAdmin =
+    rawRole === 2 ||
+    rawRole === '2' ||
+    strRole === 'admin' ||
+    strRole === 'client_admin' ||
+    strRole === 'clientadmin' ||
+    strRole === 'client admin';
+  const isUser = strRole === 'user' || strRole === 'student' || strRole === 'learner' || strRole === 'end_user' || rawRole === 3 || rawRole === '3';
+
+  let normalizedRole = 'admin';
+  let roleId = 2;
+  if (isSuperAdmin) {
+    normalizedRole = 'super_admin';
+    roleId = 1;
+  } else if (isAuthorAdmin) {
+    normalizedRole = 'author_admin';
+    roleId = 4;
+  }
+  return { isUser, isAllowedAdmin: isSuperAdmin || isAuthorAdmin || isAdmin, normalizedRole, roleId };
+};
+
+const persistAdminSessionInStorage = (finalUser, { accessToken, refreshToken }) => {
+  localStorage.setItem('admin_user', JSON.stringify(finalUser));
+  localStorage.setItem('user', JSON.stringify(finalUser));
+  if (accessToken) {
+    localStorage.setItem('accessToken', accessToken);
+    localStorage.setItem('admin_accessToken', accessToken);
+  }
+  if (refreshToken) {
+    localStorage.setItem('refreshToken', refreshToken);
+    localStorage.setItem('admin_refreshToken', refreshToken);
+    localStorage.setItem('token', refreshToken);
+  }
+  localStorage.setItem('lastUserActivity', Date.now().toString());
+  sessionStorage.removeItem('tempLoginData');
+};
+
+const extractLocationQueryString = () => {
+  const hash = window.location.hash || '';
+  if (hash.includes('?')) {
+    return hash.split('?')[1];
+  }
+  return window.location.search ? window.location.search.substring(1) : '';
+};
+
+const BackToSignInLink = ({ label, onClick }) => (
+  <div style={{ textAlign: 'center', fontSize: '14px' }}>
+    <button
+      type="button"
+      onClick={onClick}
+      style={{
+        background: 'none',
+        border: 'none',
+        padding: 0,
+        font: 'inherit',
+        color: 'var(--text-secondary)',
+        cursor: 'pointer',
+        fontWeight: 600
+      }}
+    >
+      {label}
+    </button>
+  </div>
+);
+
 // 6-Digit Pin Input Component
 export const SixDigitOtpInput = ({ value, onChange, disabled }) => {
   const inputRefs = React.useRef([]);
 
-  const digits = Array.from({ length: 6 }, (_, i) => (value && value[i]) || '');
+  const digits = Array.from({ length: 6 }, (_, i) => value?.[i] || '');
 
   const handleChange = (e, index) => {
     const val = e.target.value.replace(/\D/g, '');
@@ -62,10 +175,9 @@ export const SixDigitOtpInput = ({ value, onChange, disabled }) => {
   };
 
   return (
-    <div 
-      role="group"
+    <fieldset
       aria-label="6-digit verification code"
-      style={{ display: 'flex', gap: '8px', justifyContent: 'center', margin: '20px 0 28px' }}
+      style={{ display: 'flex', gap: '8px', justifyContent: 'center', margin: '20px 0 28px', border: 'none', padding: 0, minWidth: 0 }}
       onPaste={handlePaste}
     >
       {Array.from({ length: 6 }, (_, i) => (
@@ -98,6 +210,169 @@ export const SixDigitOtpInput = ({ value, onChange, disabled }) => {
           }}
         />
       ))}
+    </fieldset>
+  );
+};
+
+const LoginFloatingControls = ({ language, setLanguage, theme, toggleTheme }) => (
+  <div style={{
+    position: 'absolute',
+    top: '24px',
+    right: '24px',
+    display: 'flex',
+    alignItems: 'center',
+    gap: '10px',
+    zIndex: 100
+  }}>
+    <div style={{
+      background: 'var(--bg-secondary)',
+      border: '1px solid var(--border-color)',
+      borderRadius: '20px',
+      padding: '2px 10px',
+      display: 'flex',
+      alignItems: 'center',
+      gap: '6px',
+      boxShadow: 'var(--shadow-md)',
+      height: '40px',
+      boxSizing: 'border-box'
+    }}>
+      <span style={{ fontSize: '15px' }}>🌐</span>
+      <select
+        aria-label="Language"
+        value={language}
+        onChange={(e) => setLanguage(e.target.value)}
+        style={{
+          background: 'transparent',
+          border: 'none',
+          color: 'var(--text-primary)',
+          fontSize: '13px',
+          fontWeight: 600,
+          cursor: 'pointer',
+          outline: 'none'
+        }}
+      >
+        <option value="en" style={{ background: 'var(--bg-secondary)', color: 'var(--text-primary)' }}>English</option>
+        <option value="hi" style={{ background: 'var(--bg-secondary)', color: 'var(--text-primary)' }}>हिन्दी</option>
+        <option value="kn" style={{ background: 'var(--bg-secondary)', color: 'var(--text-primary)' }}>ಕನ್ನಡ</option>
+      </select>
+    </div>
+
+    <button
+      onClick={toggleTheme}
+      style={{
+        background: 'var(--bg-secondary)',
+        border: '1px solid var(--border-color)',
+        borderRadius: '50%',
+        width: '40px',
+        height: '40px',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        cursor: 'pointer',
+        color: 'var(--text-primary)',
+        fontSize: '20px',
+        boxShadow: 'var(--shadow-md)',
+        transition: 'all 0.2s'
+      }}
+      title="Toggle Theme"
+      aria-label="Toggle Theme"
+      type="button"
+    >
+      {theme === 'dark' ? (
+        <i className="fa-solid fa-sun" style={{ color: '#f59e0b', fontSize: '18px' }}></i>
+      ) : (
+        <i className="fa-solid fa-moon" style={{ color: '#6366f1', fontSize: '18px' }}></i>
+      )}
+    </button>
+  </div>
+);
+
+const LoginCustomAlertModal = ({ customAlert, onClose }) => {
+  if (!customAlert.show) return null;
+  const isSuccess = customAlert.type === 'success';
+  const accentColor = isSuccess ? '#1890ff' : '#f5222d';
+
+  return (
+    <div style={{
+      position: 'fixed',
+      top: 0,
+      left: 0,
+      right: 0,
+      bottom: 0,
+      background: 'rgba(0, 0, 0, 0.7)',
+      backdropFilter: 'blur(5px)',
+      display: 'flex',
+      justifyContent: 'center',
+      alignItems: 'center',
+      zIndex: 10000,
+      animation: 'fadeIn 0.25s ease'
+    }}>
+      <div style={{
+        background: '#ffffff',
+        borderRadius: '16px',
+        boxShadow: '0 12px 30px rgba(0,0,0,0.15)',
+        width: '100%',
+        maxWidth: '360px',
+        padding: '40px 24px',
+        textAlign: 'center',
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        color: '#333333',
+        animation: 'scaleIn 0.25s ease'
+      }}>
+        <div style={{
+          width: '64px',
+          height: '64px',
+          borderRadius: '50%',
+          border: `3px solid ${accentColor}`,
+          display: 'flex',
+          justifyContent: 'center',
+          alignItems: 'center',
+          marginBottom: '20px'
+        }}>
+          {isSuccess ? (
+            <svg aria-hidden="true" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#1890ff" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+          ) : (
+            <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#f5222d" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          )}
+        </div>
+
+        <h3 style={{ fontSize: '24px', fontWeight: 700, color: accentColor, margin: '0 0 12px 0' }}>
+          {customAlert.title}
+        </h3>
+
+        <p style={{ fontSize: '14px', color: '#666666', lineHeight: '1.5', margin: '0 0 28px 0' }}>
+          {customAlert.message}
+        </p>
+
+        <button
+          type="button"
+          onClick={onClose}
+          style={{
+            background: isSuccess ? '#3a78f2' : '#de2424',
+            color: '#ffffff',
+            border: 'none',
+            borderRadius: '8px',
+            padding: '12px 24px',
+            fontSize: '15px',
+            fontWeight: 600,
+            width: '100%',
+            cursor: 'pointer',
+            transition: 'opacity 0.2s',
+            outline: 'none'
+          }}
+          onMouseEnter={(e) => { e.currentTarget.style.opacity = 0.9; }}
+          onMouseLeave={(e) => { e.currentTarget.style.opacity = 1; }}
+        >
+          {customAlert.buttonText}
+        </button>
+      </div>
     </div>
   );
 };
@@ -129,6 +404,7 @@ const Login = () => {
       const saved = sessionStorage.getItem('tempLoginData');
       return saved ? JSON.parse(saved) : null;
     } catch (e) {
+      logger.warn('Failed to parse temporary login data from sessionStorage:', e);
       return null;
     }
   });
@@ -251,6 +527,92 @@ const Login = () => {
     }
   };
 
+  const redirectToLearnerPortal = ({ accessToken, refreshToken, userEmail, name, userId }) => {
+    clearTransientAuthStorage(true);
+    try {
+      sessionStorage.removeItem('tempLoginData');
+    } catch (error) {
+      logger.warn('Failed to clear temporary login data during learner redirect:', error);
+    }
+
+    const learnerUrl = `http://localhost:3001/VideoStreeming/#/?sso_token=${encodeURIComponent(accessToken)}&sso_refresh_token=${encodeURIComponent(refreshToken)}&sso_email=${encodeURIComponent(userEmail)}&sso_name=${encodeURIComponent(name)}&sso_id=${encodeURIComponent(userId)}&sso_role=user`;
+    showSuccess(`Welcome, ${name}! You are logged in as a Learner. Redirecting to the Learner Portal...`, () => {
+      window.location.href = learnerUrl;
+    });
+    setTimeout(() => {
+      window.location.href = learnerUrl;
+    }, 1500);
+  };
+
+  const handleOtpVerificationError = (err) => {
+    const status = err?.status || err?.statusCode || err?.response?.status;
+    const errMsg = String(err?.message || err || '');
+    if (err.status === 402 || status === 402 || status === '402') {
+      showError('Invalid OTP');
+      setError(err.message || 'Invalid OTP code. Please enter the correct code.');
+      return;
+    }
+    if (status === 404 || status === '404' || errMsg.includes('404')) {
+      const errorMsg = 'This account does not have administrative privileges. Please use the Learner Portal to sign in.';
+      showError(errorMsg, null, 'Access Denied');
+      setError(errorMsg);
+      return;
+    }
+    const fallback = err.message || 'Invalid OTP code. Please enter the correct code.';
+    showError(fallback);
+    setError(fallback);
+  };
+
+  const handleMissingOtpTokens = () => {
+    clearTokens();
+    try {
+      sessionStorage.removeItem('tempLoginData');
+    } catch (error) {
+      logger.warn('Failed to remove temporary login data:', error);
+    }
+    const msg = 'Login failed: Authentication token was not received. Please try again.';
+    showError(msg);
+    setError(msg);
+  };
+
+  const handleUnrecognizedRole = () => {
+    clearTransientAuthStorage(false);
+    try {
+      sessionStorage.removeItem('tempLoginData');
+    } catch (error) {
+      logger.warn('Failed to clear temporary login data for unrecognized role:', error);
+    }
+    showError('Access Denied: Unrecognized role for the Admin Portal.');
+  };
+
+  const completeAdminOtpLogin = ({ resData, finalUser, accessToken, refreshToken }) => {
+    const expiresAt = resData.expiresAt || (Date.now() + SESSION_TTL_MS);
+    setSessionData(finalUser, expiresAt, { accessToken, refreshToken });
+    try {
+      persistAdminSessionInStorage(finalUser, { accessToken, refreshToken });
+    } catch (error) {
+      logger.error('Failed to persist admin session after OTP verification:', error);
+      showError('Unable to save login session in browser storage. Please check browser settings.');
+    }
+
+    if (typeof authLogin === 'function') {
+      authLogin(finalUser);
+    }
+    setSuccessMessage('');
+    setTimerActive(false);
+
+    if (finalUser.role === 'super_admin') {
+      navigate('/super-admin');
+      return;
+    }
+    if (finalUser.role === 'admin' || finalUser.role === 'author_admin') {
+      navigate('/admin');
+      return;
+    }
+    clearTokens();
+    showError('Access Denied: End users cannot access the Admin Portal.');
+  };
+
   const handleOtpSubmit = async (e) => {
     e.preventDefault();
     setError('');
@@ -259,187 +621,43 @@ const Login = () => {
     try {
       // 3. Call vdotp workflow to verify OTP
       const otpRes = await api.auth.otp(email, 'verifyOtp', otpCode);
-      
-      // Robustly unwrap array, n8n JSON, or flat object from response
-      const rawData = Array.isArray(otpRes) ? (otpRes[0] || {}) : (otpRes || {});
-      const resData = (rawData && typeof rawData === 'object' && 'json' in rawData) ? rawData.json : rawData;
-
-      // Extract user info and tokens from response payload or previous login step
-      const rawLogin = Array.isArray(tempLoginData) ? (tempLoginData[0] || {}) : (tempLoginData || {});
-      const loginData = (rawLogin && typeof rawLogin === 'object' && 'json' in rawLogin) ? rawLogin.json : rawLogin;
+      const resData = unwrapAuthPayload(otpRes);
+      const loginData = unwrapAuthPayload(tempLoginData);
       const userObj = resData.user || loginData.user || null;
-      
-      // Prefer token issued after successful OTP verification, falling back to login response
-      let finalAccessToken = null;
-      let finalRefreshToken = null;
-
-      if (isValidToken(resData.accessToken)) {
-        finalAccessToken = resData.accessToken.trim();
-      } else if (isValidToken(loginData.accessToken)) {
-        finalAccessToken = loginData.accessToken.trim();
-      } else if (isValidToken(resData.jwt)) {
-        finalAccessToken = resData.jwt.trim();
-      } else if (isValidToken(loginData.jwt)) {
-        finalAccessToken = loginData.jwt.trim();
-      }
-
-      if (isValidToken(resData.token)) {
-        finalRefreshToken = resData.token.trim();
-      } else if (isValidToken(resData.refreshToken)) {
-        finalRefreshToken = resData.refreshToken.trim();
-      } else if (isValidToken(loginData.token)) {
-        finalRefreshToken = loginData.token.trim();
-      } else if (isValidToken(loginData.refreshToken)) {
-        finalRefreshToken = loginData.refreshToken.trim();
-      }
-
-      if (!finalAccessToken && finalRefreshToken) {
-        finalAccessToken = finalRefreshToken;
-      }
-      if (!finalRefreshToken && finalAccessToken) {
-        finalRefreshToken = finalAccessToken;
-      }
+      const { accessToken, refreshToken } = resolveOtpTokens(resData, loginData);
 
       // Reject undefined, null, empty strings, whitespace-only values, literal "undefined" or "null"
-      if (!isValidToken(finalAccessToken) || !isValidToken(finalRefreshToken)) {
-        clearTokens();
-        try {
-          sessionStorage.removeItem('tempLoginData');
-        } catch (error) {
-          logger.warn('Failed to remove temporary login data:', error);
-        }
-        showError('Login failed: Authentication token was not received. Please try again.');
-        setError('Login failed: Authentication token was not received. Please try again.');
-        setLoading(false);
+      if (!isValidToken(accessToken) || !isValidToken(refreshToken)) {
+        handleMissingOtpTokens();
         return;
       }
 
-      const accessToken = finalAccessToken;
-      const refreshToken = finalRefreshToken;
-
-      const rawRole = resData.role ?? resData.role_id ?? (userObj ? (userObj.role ?? userObj.role_id) : '') ?? (loginData.role ?? loginData.role_id ?? '');
-      const strRole = String(rawRole || '').trim().toLowerCase();
-
-      const name = resData.name || (userObj ? userObj.name : '') || loginData.name || email.split('@')[0];
-      const userEmail = resData.email || (userObj ? userObj.email : '') || email;
-      const userId = resData.id || resData.user_id || (userObj ? (userObj.id || userObj.user_id) : null) || loginData.id || 'u-' + Date.now();
-
-      let isSuperAdmin = (rawRole === 1 || rawRole === '1' || strRole === 'super_admin' || strRole === 'superadmin');
-      let isAuthorAdmin = (rawRole === 4 || rawRole === '4' || strRole === '4' || strRole === 'author_admin' || strRole === 'author admin');
-      let isAdmin = (rawRole === 2 || rawRole === '2' || strRole === 'admin' || strRole === 'client_admin' || strRole === 'clientadmin' || strRole === 'client admin');
-      let isUser = (strRole === 'user' || strRole === 'student' || strRole === 'learner' || strRole === 'end_user' || rawRole === 3 || rawRole === '3');
+      const rawRole = resData.role ?? resData.role_id ?? userObj?.role ?? userObj?.role_id ?? loginData.role ?? loginData.role_id ?? '';
+      const name = resData.name || userObj?.name || loginData.name || email.split('@')[0];
+      const userEmail = resData.email || userObj?.email || email;
+      const userId = resData.id || resData.user_id || userObj?.id || userObj?.user_id || loginData.id || `u-${Date.now()}`;
+      const { isUser, isAllowedAdmin, normalizedRole, roleId } = classifyUserRole(rawRole);
 
       if (isUser) {
-        localStorage.removeItem('accessToken');
-        localStorage.removeItem('refreshToken');
-        localStorage.removeItem('admin_accessToken');
-        localStorage.removeItem('admin_refreshToken');
-        localStorage.removeItem('user');
-        localStorage.removeItem('admin_user');
-        localStorage.removeItem('lastUserActivity');
-        localStorage.removeItem('rememberedPassword');
-        sessionStorage.removeItem('rememberedPassword');
-        try {
-          sessionStorage.removeItem('tempLoginData');
-        } catch (error) {
-          logger.warn('Failed to clear temporary login data during learner redirect:', error);
-        }
-
-        const learnerUrl = `http://localhost:3001/VideoStreeming/#/?sso_token=${encodeURIComponent(accessToken)}&sso_refresh_token=${encodeURIComponent(refreshToken)}&sso_email=${encodeURIComponent(userEmail)}&sso_name=${encodeURIComponent(name)}&sso_id=${encodeURIComponent(userId)}&sso_role=user`;
-        
-        showSuccess(`Welcome, ${name}! You are logged in as a Learner. Redirecting to the Learner Portal...`, () => {
-          window.location.href = learnerUrl;
-        });
-        setTimeout(() => {
-          window.location.href = learnerUrl;
-        }, 1500);
-        setLoading(false);
+        redirectToLearnerPortal({ accessToken, refreshToken, userEmail, name, userId });
         return;
       }
-
-      if (!isSuperAdmin && !isAuthorAdmin && !isAdmin) {
-        localStorage.removeItem('accessToken');
-        localStorage.removeItem('refreshToken');
-        localStorage.removeItem('admin_accessToken');
-        localStorage.removeItem('admin_refreshToken');
-        localStorage.removeItem('user');
-        localStorage.removeItem('admin_user');
-        localStorage.removeItem('lastUserActivity');
-        try {
-          sessionStorage.removeItem('tempLoginData');
-        } catch (error) {
-          logger.warn('Failed to clear temporary login data for unrecognized role:', error);
-        }
-        showError('Access Denied: Unrecognized role for the Admin Portal.');
-        setLoading(false);
+      if (!isAllowedAdmin) {
+        handleUnrecognizedRole();
         return;
       }
-
-      let normalizedRole = isSuperAdmin ? 'super_admin' : (isAuthorAdmin ? 'author_admin' : 'admin');
 
       const finalUser = {
         id: userId,
-        name: name,
+        name,
         email: userEmail,
         role: normalizedRole,
-        role_id: isAuthorAdmin ? 4 : (normalizedRole === 'super_admin' ? 1 : 2),
+        role_id: roleId,
         originalRole: rawRole
       };
-
-      // Set session data with expiration: both sessionStorage and localStorage for reliable multi-tab & API call access
-      const expiresAt = resData.expiresAt || (Date.now() + SESSION_TTL_MS);
-      setSessionData(finalUser, expiresAt, { accessToken, refreshToken });
-      try {
-        localStorage.setItem('admin_user', JSON.stringify(finalUser));
-        localStorage.setItem('user', JSON.stringify(finalUser));
-        if (accessToken) {
-          localStorage.setItem('accessToken', accessToken);
-          localStorage.setItem('admin_accessToken', accessToken);
-        }
-        if (refreshToken) {
-          localStorage.setItem('refreshToken', refreshToken);
-          localStorage.setItem('admin_refreshToken', refreshToken);
-          localStorage.setItem('token', refreshToken);
-        }
-        localStorage.setItem('lastUserActivity', Date.now().toString());
-        sessionStorage.removeItem('tempLoginData');
-      } catch (error) {
-        logger.error('Failed to persist admin session after OTP verification:', error);
-        showError('Unable to save login session in browser storage. Please check browser settings.');
-      }
-
-      // Update AuthContext state immediately so route guards recognize active session
-      if (typeof authLogin === 'function') {
-        authLogin(finalUser);
-      }
-
-      setSuccessMessage('');
-      setTimerActive(false);
-
-      // Redirect based on role
-      if (normalizedRole === 'super_admin') {
-        navigate('/super-admin');
-      } else if (normalizedRole === 'admin' || normalizedRole === 'author_admin') {
-        navigate('/admin');
-      } else {
-        clearTokens();
-        showError('Access Denied: End users cannot access the Admin Portal.');
-        return;
-      }
+      completeAdminOtpLogin({ resData, finalUser, accessToken, refreshToken });
     } catch (err) {
-      const status = err?.status || err?.statusCode || err?.response?.status;
-      const errMsg = String(err?.message || err || '');
-      if (err.status === 402 || status === 402 || status === '402') {
-        showError('Invalid OTP');
-      } else if (status === 404 || status === '404' || errMsg.includes('404')) {
-        const errorMsg = 'This account does not have administrative privileges. Please use the Learner Portal to sign in.';
-        showError(errorMsg, null, 'Access Denied');
-        setError(errorMsg);
-        return;
-      } else {
-        showError(err.message || 'Invalid OTP code. Please enter the correct code.');
-      }
-      setError(err.message || 'Invalid OTP code. Please enter the correct code.');
+      handleOtpVerificationError(err);
     } finally {
       setLoading(false);
     }
@@ -476,7 +694,7 @@ const Login = () => {
     try {
       const res = await api.auth.forgotPassword(trimmedEmail);
       const msg =
-        (res && res.message) ||
+        res?.message ||
         'If an account exists for that email address, password reset instructions have been sent.';
       setSuccessMessage(msg);
       setResetToken('');
@@ -519,7 +737,7 @@ const Login = () => {
         newPassword
       );
       const msg =
-        (res && res.message) ||
+        res?.message ||
         'Password reset successfully. Please login with your new password.';
       setSuccessMessage(msg);
       setAuthMode('login');
@@ -544,48 +762,47 @@ const Login = () => {
   const navigateRef = useRef(navigate);
   navigateRef.current = navigate;
 
+  const handleSsoRedirectOnMount = (params) => {
+    const ssoToken = params.get('sso_token');
+    const ssoRefreshToken = params.get('sso_refresh_token') || ssoToken;
+    const ssoRole = params.get('sso_role');
+    if (!ssoToken || !ssoRole || ssoRole === 'user') {
+      return false;
+    }
+
+    const ssoEmail = params.get('sso_email') || '';
+    const ssoName = params.get('sso_name') || (ssoEmail ? ssoEmail.split('@')[0] : 'Admin');
+    const ssoId = params.get('sso_id') || `a-${Date.now()}`;
+    const finalUser = {
+      id: ssoId,
+      name: ssoName,
+      email: ssoEmail,
+      role: ssoRole,
+      role_id: ssoRole === 'super_admin' ? 1 : 2,
+      originalRole: ssoRole
+    };
+    setSessionData(finalUser, Date.now() + SESSION_TTL_MS, { accessToken: ssoToken, refreshToken: ssoRefreshToken });
+    try {
+      persistAdminSessionInStorage(finalUser, { accessToken: ssoToken, refreshToken: ssoRefreshToken });
+    } catch (error) {
+      logger.error('Failed to persist SSO login session in browser storage:', error);
+      showError('Unable to save login session in browser storage. Please check browser settings.');
+    }
+    if (typeof authLoginRef.current === 'function') {
+      authLoginRef.current(finalUser);
+    }
+    navigateRef.current(ssoRole === 'super_admin' ? '/super-admin' : '/admin');
+    return true;
+  };
+
   React.useEffect(() => {
     // Automatically purge legacy saved passwords from browser storage
     localStorage.removeItem('rememberedPassword');
     sessionStorage.removeItem('rememberedPassword');
 
     // Check for cross-portal SSO token handoff (e.g. redirected from Learner Portal)
-    const hash = window.location.hash || '';
-    const queryPart = hash.includes('?') ? hash.split('?')[1] : (window.location.search ? window.location.search.substring(1) : '');
-    const params = new URLSearchParams(queryPart);
-    const ssoToken = params.get('sso_token');
-    const ssoRefreshToken = params.get('sso_refresh_token') || ssoToken;
-    const ssoRole = params.get('sso_role');
-    if (ssoToken && ssoRole && ssoRole !== 'user') {
-      const ssoEmail = params.get('sso_email') || '';
-      const ssoName = params.get('sso_name') || (ssoEmail ? ssoEmail.split('@')[0] : 'Admin');
-      const ssoId = params.get('sso_id') || 'a-' + Date.now();
-      const finalUser = {
-        id: ssoId,
-        name: ssoName,
-        email: ssoEmail,
-        role: ssoRole,
-        role_id: ssoRole === 'super_admin' ? 1 : 2,
-        originalRole: ssoRole
-      };
-      setSessionData(finalUser, Date.now() + SESSION_TTL_MS, { accessToken: ssoToken, refreshToken: ssoRefreshToken });
-      try {
-        localStorage.setItem('admin_user', JSON.stringify(finalUser));
-        localStorage.setItem('user', JSON.stringify(finalUser));
-        localStorage.setItem('accessToken', ssoToken);
-        localStorage.setItem('admin_accessToken', ssoToken);
-        localStorage.setItem('refreshToken', ssoRefreshToken);
-        localStorage.setItem('admin_refreshToken', ssoRefreshToken);
-        localStorage.setItem('token', ssoRefreshToken);
-        localStorage.setItem('lastUserActivity', Date.now().toString());
-      } catch (error) {
-        logger.error('Failed to persist SSO login session in browser storage:', error);
-        showError('Unable to save login session in browser storage. Please check browser settings.');
-      }
-      if (typeof authLoginRef.current === 'function') {
-        authLoginRef.current(finalUser);
-      }
-      navigateRef.current(ssoRole === 'super_admin' ? '/super-admin' : '/admin');
+    const params = new URLSearchParams(extractLocationQueryString());
+    if (handleSsoRedirectOnMount(params)) {
       return;
     }
 
@@ -596,6 +813,7 @@ const Login = () => {
     }
     // Password field must always remain empty
     setPassword('');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   React.useEffect(() => {
@@ -627,74 +845,12 @@ const Login = () => {
       </div>
 
       {/* Floating Controls: Language Switcher & Theme Toggle */}
-      <div style={{
-        position: 'absolute',
-        top: '24px',
-        right: '24px',
-        display: 'flex',
-        alignItems: 'center',
-        gap: '10px',
-        zIndex: 100
-      }}>
-        <div style={{
-          background: 'var(--bg-secondary)',
-          border: '1px solid var(--border-color)',
-          borderRadius: '20px',
-          padding: '2px 10px',
-          display: 'flex',
-          alignItems: 'center',
-          gap: '6px',
-          boxShadow: 'var(--shadow-md)',
-          height: '40px',
-          boxSizing: 'border-box'
-        }}>
-          <span style={{ fontSize: '15px' }}>🌐</span>
-          <select
-            value={language}
-            onChange={(e) => setLanguage(e.target.value)}
-            style={{
-              background: 'transparent',
-              border: 'none',
-              color: 'var(--text-primary)',
-              fontSize: '13px',
-              fontWeight: 600,
-              cursor: 'pointer',
-              outline: 'none'
-            }}
-          >
-            <option value="en" style={{ background: 'var(--bg-secondary)', color: 'var(--text-primary)' }}>English</option>
-            <option value="hi" style={{ background: 'var(--bg-secondary)', color: 'var(--text-primary)' }}>हिन्दी</option>
-            <option value="kn" style={{ background: 'var(--bg-secondary)', color: 'var(--text-primary)' }}>ಕನ್ನಡ</option>
-          </select>
-        </div>
-
-        <button 
-          onClick={toggleTheme}
-          style={{
-            background: 'var(--bg-secondary)',
-            border: '1px solid var(--border-color)',
-            borderRadius: '50%',
-            width: '40px',
-            height: '40px',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            cursor: 'pointer',
-            color: 'var(--text-primary)',
-            fontSize: '20px',
-            boxShadow: 'var(--shadow-md)',
-            transition: 'all 0.2s'
-          }}
-          title="Toggle Theme"
-          type="button"
-        >
-          {theme === 'dark' ? (
-            <i className="fa-solid fa-sun" style={{ color: '#f59e0b', fontSize: '18px' }}></i>
-          ) : (
-            <i className="fa-solid fa-moon" style={{ color: '#6366f1', fontSize: '18px' }}></i>
-          )}
-        </button>
-      </div>
+      <LoginFloatingControls
+        language={language}
+        setLanguage={setLanguage}
+        theme={theme}
+        toggleTheme={toggleTheme}
+      />
 
       {/* Auth Form Overlay Container */}
       <div className="auth-card glass-card animate-fade-in" style={{ position: 'relative', zIndex: 10 }}>
@@ -779,6 +935,7 @@ const Login = () => {
                 />
                 <button 
                   type="button"
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
                   onClick={() => setShowPassword(!showPassword)}
                   style={{
                     position: 'absolute',
@@ -798,11 +955,11 @@ const Login = () => {
                   onMouseLeave={e => e.currentTarget.style.color = 'var(--text-secondary)'}
                 >
                   {showPassword ? (
-                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.8} stroke="currentColor" style={{ width: '20px', height: '20px' }}>
+                    <svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.8} stroke="currentColor" style={{ width: '20px', height: '20px' }}>
                       <path strokeLinecap="round" strokeLinejoin="round" d="M3.98 8.223A10.477 10.477 0 0 0 1.934 12C3.226 16.338 7.244 19.5 12 19.5c.993 0 1.953-.138 2.863-.395M6.228 6.228A10.451 10.451 0 0 1 12 4.5c4.756 0 8.773 3.162 10.065 7.498a10.522 10.522 0 0 1-4.293 5.774M6.228 6.228 3 3m3.228 3.228 3.65 3.65m7.815 7.815 3 3m-3-3-3.65-3.65m0 0a3 3 0 1 0-4.243-4.243m4.242 4.242L9.88 9.88" />
                     </svg>
                   ) : (
-                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.8} stroke="currentColor" style={{ width: '20px', height: '20px' }}>
+                    <svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.8} stroke="currentColor" style={{ width: '20px', height: '20px' }}>
                       <path strokeLinecap="round" strokeLinejoin="round" d="M2.036 12.322a1.012 1.012 0 0 1 0-.639C3.423 7.51 7.36 4.5 12 4.5c4.638 0 8.573 3.007 9.963 7.178.07.207.07.431 0 .639C20.577 16.49 16.64 19.5 12 19.5c-4.638 0-8.573-3.007-9.963-7.178Z" />
                       <path strokeLinecap="round" strokeLinejoin="round" d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" />
                     </svg>
@@ -819,10 +976,11 @@ const Login = () => {
                   onChange={(e) => setRememberMe(e.target.checked)}
                   style={{ accentColor: 'var(--accent-primary)', cursor: 'pointer' }}
                 />
-                Remember me
+                <span>Remember me</span>
               </label>
 
-              <span
+              <button
+                type="button"
                 onClick={() => {
                   setAuthMode('forgot');
                   setForgotEmail(email);
@@ -830,6 +988,10 @@ const Login = () => {
                   setSuccessMessage('');
                 }}
                 style={{
+                  background: 'none',
+                  border: 'none',
+                  padding: 0,
+                  font: 'inherit',
                   fontSize: '14px',
                   color: 'var(--accent-primary)',
                   fontWeight: 600,
@@ -838,7 +1000,7 @@ const Login = () => {
                 }}
               >
                 {t('auth.forgotPassword') || 'Forgot Password?'}
-              </span>
+              </button>
             </div>
 
             <button type="submit" className="btn btn-primary" style={{ width: '100%', marginBottom: '16px' }} disabled={loading}>
@@ -857,7 +1019,7 @@ const Login = () => {
             </p>
 
             <div className="form-group">
-              <label className="form-label" style={{ textAlign: 'center', display: 'block' }}>Enter OTP</label>
+              <span className="form-label" style={{ textAlign: 'center', display: 'block' }}>Enter OTP</span>
               <SixDigitOtpInput 
                 value={otpCode}
                 onChange={setOtpCode}
@@ -891,14 +1053,16 @@ const Login = () => {
               )}
             </div>
 
-            <div style={{ textAlign: 'center', fontSize: '14px' }}>
-              <span 
-                onClick={() => { setAuthMode('login'); setError(''); setSuccessMessage(''); setOtpCode(''); setTimerActive(false); }}
-                style={{ color: 'var(--text-secondary)', cursor: 'pointer', fontWeight: 600 }}
-              >
-                {t('auth.backToSignIn')}
-              </span>
-            </div>
+            <BackToSignInLink
+              label={t('auth.backToSignIn')}
+              onClick={() => {
+                setAuthMode('login');
+                setError('');
+                setSuccessMessage('');
+                setOtpCode('');
+                setTimerActive(false);
+              }}
+            />
           </form>
         )}
 
@@ -912,8 +1076,9 @@ const Login = () => {
             </p>
 
             <div className="form-group">
-              <label className="form-label">{t('auth.emailAddress')}</label>
+              <label htmlFor="forgot-email" className="form-label">{t('auth.emailAddress')}</label>
               <input
+                id="forgot-email"
                 type="email"
                 className="form-input"
                 placeholder="name@example.com"
@@ -927,14 +1092,14 @@ const Login = () => {
               {loading ? t('auth.sending') : t('auth.sendResetLink')}
             </button>
 
-            <div style={{ textAlign: 'center', fontSize: '14px' }}>
-              <span 
-                onClick={() => { setAuthMode('login'); setError(''); setSuccessMessage(''); }}
-                style={{ color: 'var(--text-secondary)', cursor: 'pointer', fontWeight: 600 }}
-              >
-                {t('auth.backToSignIn')}
-              </span>
-            </div>
+            <BackToSignInLink
+              label={t('auth.backToSignIn')}
+              onClick={() => {
+                setAuthMode('login');
+                setError('');
+                setSuccessMessage('');
+              }}
+            />
           </form>
         )}
 
@@ -948,8 +1113,9 @@ const Login = () => {
             </p>
 
             <div className="form-group">
-              <label className="form-label">{t('auth.resetToken')}</label>
+              <label htmlFor="reset-token" className="form-label">{t('auth.resetToken')}</label>
               <input
+                id="reset-token"
                 type="text"
                 className="form-input"
                 placeholder="Enter token"
@@ -960,8 +1126,9 @@ const Login = () => {
             </div>
 
             <div className="form-group">
-              <label className="form-label">{t('auth.newPassword')}</label>
+              <label htmlFor="new-password" className="form-label">{t('auth.newPassword')}</label>
               <input
+                id="new-password"
                 type="password"
                 className="form-input"
                 placeholder={t('auth.passwordMin')}
@@ -972,8 +1139,9 @@ const Login = () => {
             </div>
 
             <div className="form-group">
-              <label className="form-label">{t('auth.confirmPassword')}</label>
+              <label htmlFor="confirm-password" className="form-label">{t('auth.confirmPassword')}</label>
               <input
+                id="confirm-password"
                 type="password"
                 className="form-input"
                 placeholder={t('auth.reenterPassword')}
@@ -987,118 +1155,26 @@ const Login = () => {
               {loading ? t('auth.resetting') : t('auth.updatePassword')}
             </button>
 
-            <div style={{ textAlign: 'center', fontSize: '14px' }}>
-              <span 
-                onClick={() => { setAuthMode('login'); setError(''); setSuccessMessage(''); }}
-                style={{ color: 'var(--text-secondary)', cursor: 'pointer', fontWeight: 600 }}
-              >
-                {t('auth.backToSignIn')}
-              </span>
-            </div>
+            <BackToSignInLink
+              label={t('auth.backToSignIn')}
+              onClick={() => {
+                setAuthMode('login');
+                setError('');
+                setSuccessMessage('');
+              }}
+            />
           </form>
         )}
       </div>
 
       {/* --- CUSTOM ALERT MODAL --- */}
-      {customAlert.show && (
-        <div style={{
-          position: 'fixed',
-          top: 0,
-          left: 0,
-          right: 0,
-          bottom: 0,
-          background: 'rgba(0, 0, 0, 0.7)',
-          backdropFilter: 'blur(5px)',
-          display: 'flex',
-          justifyContent: 'center',
-          alignItems: 'center',
-          zIndex: 10000,
-          animation: 'fadeIn 0.25s ease'
-        }}>
-          <div style={{
-            background: '#ffffff',
-            borderRadius: '16px',
-            boxShadow: '0 12px 30px rgba(0,0,0,0.15)',
-            width: '100%',
-            maxWidth: '360px',
-            padding: '40px 24px',
-            textAlign: 'center',
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'center',
-            color: '#333333',
-            animation: 'scaleIn 0.25s ease'
-          }}>
-            {/* Circle Icon */}
-            <div style={{
-              width: '64px',
-              height: '64px',
-              borderRadius: '50%',
-              border: `3px solid ${customAlert.type === 'success' ? '#1890ff' : '#f5222d'}`,
-              display: 'flex',
-              justifyContent: 'center',
-              alignItems: 'center',
-              marginBottom: '20px'
-            }}>
-              {customAlert.type === 'success' ? (
-                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#1890ff" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round">
-                  <polyline points="20 6 9 17 4 12" />
-                </svg>
-              ) : (
-                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#f5222d" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round">
-                  <line x1="18" y1="6" x2="6" y2="18" />
-                  <line x1="6" y1="6" x2="18" y2="18" />
-                </svg>
-              )}
-            </div>
-
-            {/* Title */}
-            <h3 style={{
-              fontSize: '24px',
-              fontWeight: 700,
-              color: customAlert.type === 'success' ? '#1890ff' : '#f5222d',
-              margin: '0 0 12px 0'
-            }}>
-              {customAlert.title}
-            </h3>
-
-            {/* Message */}
-            <p style={{
-              fontSize: '14px',
-              color: '#666666',
-              lineHeight: '1.5',
-              margin: '0 0 28px 0'
-            }}>
-              {customAlert.message}
-            </p>
-
-            {/* Button */}
-            <button
-              onClick={() => {
-                setCustomAlert(prev => ({ ...prev, show: false }));
-                if (customAlert.onConfirm) customAlert.onConfirm();
-              }}
-              style={{
-                background: customAlert.type === 'success' ? '#3a78f2' : '#de2424',
-                color: '#ffffff',
-                border: 'none',
-                borderRadius: '8px',
-                padding: '12px 24px',
-                fontSize: '15px',
-                fontWeight: 600,
-                width: '100%',
-                cursor: 'pointer',
-                transition: 'opacity 0.2s',
-                outline: 'none'
-              }}
-              onMouseEnter={e => e.currentTarget.style.opacity = 0.9}
-              onMouseLeave={e => e.currentTarget.style.opacity = 1}
-            >
-              {customAlert.buttonText}
-            </button>
-          </div>
-        </div>
-      )}
+      <LoginCustomAlertModal
+        customAlert={customAlert}
+        onClose={() => {
+          setCustomAlert((prev) => ({ ...prev, show: false }));
+          if (customAlert.onConfirm) customAlert.onConfirm();
+        }}
+      />
     </div>
   );
 };

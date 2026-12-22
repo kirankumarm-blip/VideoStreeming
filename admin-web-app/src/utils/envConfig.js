@@ -10,6 +10,14 @@ import logger from './logger';
 
 const normalizeString = (value) => (typeof value === 'string' ? value.trim() : '');
 
+const stripTrailingSlashes = (value) => {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '/') {
+    end -= 1;
+  }
+  return value.slice(0, end);
+};
+
 export const isProductionEnv = () => {
   try {
     return process.env.NODE_ENV === 'production';
@@ -48,7 +56,7 @@ export const getConfiguredAssetBaseUrl = () => {
     url = window.__ASSET_BASE_URL__ || window.REACT_APP_ASSET_BASE_URL || window.VITE_ASSET_BASE_URL || '';
   }
 
-  return normalizeString(url).replace(/\/+$/, '');
+  return stripTrailingSlashes(normalizeString(url));
 };
 
 export const getConfiguredWebhookBaseUrl = () => {

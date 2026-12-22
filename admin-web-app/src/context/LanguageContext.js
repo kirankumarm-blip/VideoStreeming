@@ -1,4 +1,4 @@
-import React, { createContext, useState, useContext } from 'react';
+import React, { createContext, useState, useContext, useCallback, useMemo } from 'react';
 
 const LanguageContext = createContext();
 
@@ -1497,28 +1497,36 @@ const translations = {
 };
 
 export const LanguageProvider = ({ children }) => {
-  const [language, setLanguageState] = useState(() => {
+  const [language, setLanguage] = useState(() => {
     return localStorage.getItem('language') || 'en';
   });
 
-  const setLanguage = (lang) => {
-    setLanguageState(lang);
+  const changeLanguage = useCallback((lang) => {
+    setLanguage(lang);
     localStorage.setItem('language', lang);
-  };
+  }, []);
 
-  const t = (key, defaultText = '') => {
-    if (translations[language] && translations[language][key]) {
-      return translations[language][key];
-    }
-    // Fallback to English
-    if (translations['en'][key]) {
-      return translations['en'][key];
-    }
-    return defaultText || key;
-  };
+  const t = useCallback(
+    (key, defaultText = '') => {
+      if (translations[language]?.[key]) {
+        return translations[language][key];
+      }
+      // Fallback to English
+      if (translations['en'][key]) {
+        return translations['en'][key];
+      }
+      return defaultText || key;
+    },
+    [language]
+  );
+
+  const value = useMemo(
+    () => ({ language, setLanguage: changeLanguage, t }),
+    [language, changeLanguage, t]
+  );
 
   return (
-    <LanguageContext.Provider value={{ language, setLanguage, t }}>
+    <LanguageContext.Provider value={value}>
       {children}
     </LanguageContext.Provider>
   );

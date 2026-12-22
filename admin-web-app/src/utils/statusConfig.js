@@ -55,6 +55,21 @@ export const USER_STATUS_CONFIG = {
 
 export const USER_STATUS_MAP = USER_STATUS_CONFIG;
 
+const STRING_STATUS_MAP = {
+  active: USER_STATUS_CONFIG.active,
+  true: USER_STATUS_CONFIG.active,
+  '1': USER_STATUS_CONFIG.active,
+  enabled: USER_STATUS_CONFIG.active,
+  blocked: USER_STATUS_CONFIG.blocked,
+  is_blocked: USER_STATUS_CONFIG.blocked,
+  block: USER_STATUS_CONFIG.blocked,
+  inactive: USER_STATUS_CONFIG.inactive,
+  false: USER_STATUS_CONFIG.inactive,
+  '0': USER_STATUS_CONFIG.inactive,
+  disabled: USER_STATUS_CONFIG.disabled,
+  pending: USER_STATUS_CONFIG.pending
+};
+
 /**
  * Resolves a raw status value through multiple condition checks to its canonical configuration.
  * Missing, null, undefined, or unrecognised statuses return the 'unknown' configuration.
@@ -83,29 +98,7 @@ export const getUserStatusConfig = (rawStatus) => {
   // 4. String checks
   if (typeof rawStatus === 'string') {
     const trimmed = rawStatus.trim().toLowerCase();
-    if (!trimmed) {
-      return USER_STATUS_CONFIG.unknown;
-    }
-
-    if (trimmed === 'active' || trimmed === 'true' || trimmed === '1' || trimmed === 'enabled') {
-      return USER_STATUS_CONFIG.active;
-    }
-
-    if (trimmed === 'blocked' || trimmed === 'is_blocked' || trimmed === 'block') {
-      return USER_STATUS_CONFIG.blocked;
-    }
-
-    if (trimmed === 'inactive' || trimmed === 'false' || trimmed === '0') {
-      return USER_STATUS_CONFIG.inactive;
-    }
-
-    if (trimmed === 'disabled') {
-      return USER_STATUS_CONFIG.disabled;
-    }
-
-    if (trimmed === 'pending') {
-      return USER_STATUS_CONFIG.pending;
-    }
+    return STRING_STATUS_MAP[trimmed] || USER_STATUS_CONFIG.unknown;
   }
 
   // 5. Unrecognised / unexpected value

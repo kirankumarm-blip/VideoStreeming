@@ -7,6 +7,8 @@
 
 import logger from './logger';
 
+let fallbackCorrelationCounter = 0;
+
 /**
  * Generate a unique client correlation ID for request tracing when the server
  * does not supply an X-Request-ID or X-Correlation-ID.
@@ -18,12 +20,46 @@ export const generateCorrelationId = () => {
     if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
       return `client-${crypto.randomUUID()}`;
     }
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const bytes = new Uint32Array(2);
+      crypto.getRandomValues(bytes);
+      return `client-${bytes[0].toString(36)}-${bytes[1].toString(36)}`;
+    }
   } catch (e) {
-    logger.warn('crypto.randomUUID failed, falling back to pseudo-random ID:', e);
+    logger.warn('crypto correlation ID generation failed, falling back to monotonic ID:', e);
   }
+  fallbackCorrelationCounter = (fallbackCorrelationCounter + 1) % 1679616;
   const timestamp = Date.now().toString(36);
-  const randomPart = Math.random().toString(36).substring(2, 10);
-  return `client-${timestamp}-${randomPart}`;
+  const seq = fallbackCorrelationCounter.toString(36).padStart(4, '0');
+  return `client-${timestamp}-${seq}`;
+};
+
+const extractHeaderRequestId = (response) => {
+  if (!response?.headers) return null;
+  try {
+    const headerId =
+      response.headers.get('x-request-id') ||
+      response.headers.get('X-Request-ID') ||
+      response.headers.get('x-correlation-id') ||
+      response.headers.get('X-Correlation-ID') ||
+      response.headers.get('request-id');
+    return typeof headerId === 'string' && headerId.trim() ? headerId.trim() : null;
+  } catch (e) {
+    logger.warn('Failed to extract request ID from response headers:', e);
+    return null;
+  }
+};
+
+const extractBodyRequestId = (parsedBody) => {
+  if (!parsedBody || typeof parsedBody !== 'object') return null;
+  const structuredId = typeof parsedBody.id === 'string' && parsedBody.id.startsWith('req') ? parsedBody.id : null;
+  const bodyId =
+    parsedBody.requestId ||
+    parsedBody.request_id ||
+    parsedBody.correlationId ||
+    parsedBody.correlation_id ||
+    structuredId;
+  return typeof bodyId === 'string' && bodyId.trim() ? bodyId.trim() : null;
 };
 
 /**
@@ -40,38 +76,17 @@ export const generateCorrelationId = () => {
  * @returns {{ requestId: string, isServerId: boolean }}
  */
 export const extractRequestId = (response, parsedBody, clientCorrelationId = null) => {
-  // 1. Inspect response headers
-  if (response && response.headers) {
-    try {
-      const headerId = 
-        response.headers.get('x-request-id') ||
-        response.headers.get('X-Request-ID') ||
-        response.headers.get('x-correlation-id') ||
-        response.headers.get('X-Correlation-ID') ||
-        response.headers.get('request-id');
-      if (headerId && typeof headerId === 'string' && headerId.trim()) {
-        return { requestId: headerId.trim(), isServerId: true };
-      }
-    } catch (e) {
-      logger.warn('Failed to extract request ID from response headers:', e);
-    }
+  const headerId = extractHeaderRequestId(response);
+  if (headerId) {
+    return { requestId: headerId, isServerId: true };
   }
 
-  // 2. Inspect response body fields
-  if (parsedBody && typeof parsedBody === 'object') {
-    const bodyId = 
-      parsedBody.requestId ||
-      parsedBody.request_id ||
-      parsedBody.correlationId ||
-      parsedBody.correlation_id ||
-      (typeof parsedBody.id === 'string' && parsedBody.id.startsWith('req') ? parsedBody.id : null);
-    if (bodyId && typeof bodyId === 'string' && bodyId.trim()) {
-      return { requestId: bodyId.trim(), isServerId: true };
-    }
+  const bodyId = extractBodyRequestId(parsedBody);
+  if (bodyId) {
+    return { requestId: bodyId, isServerId: true };
   }
 
-  // 3. Fallback to client correlation ID
-  if (clientCorrelationId && typeof clientCorrelationId === 'string' && clientCorrelationId.trim()) {
+  if (typeof clientCorrelationId === 'string' && clientCorrelationId.trim()) {
     return { requestId: clientCorrelationId.trim(), isServerId: false };
   }
 
@@ -81,10 +96,21 @@ export const extractRequestId = (response, parsedBody, clientCorrelationId = nul
 /**
  * Patterns matching raw technical errors, database queries, stack traces, and internal file paths.
  */
+const SQL_CLAUSE_SEQUENCES = [
+  { leadRegex: /\bselect\s+/gi, tailRegex: /\s+from\s+/i },
+  { leadRegex: /\bupdate\s+/gi, tailRegex: /\s+set\s+/i }
+];
+
+const hasSqlClauseSequence = (text) =>
+  SQL_CLAUSE_SEQUENCES.some(({ leadRegex, tailRegex }) => {
+    leadRegex.lastIndex = 0;
+    const match = leadRegex.exec(text);
+    if (!match) return false;
+    return tailRegex.test(text.slice(match.index + match[0].length));
+  });
+
 const TECHNICAL_ERROR_PATTERNS = [
-  /select\s+[\s\S]*?\s+from\s+/i,
   /insert\s+into\s+/i,
-  /update\s+[\s\S]*?\s+set\s+/i,
   /delete\s+from\s+/i,
   /syntax\s+error\s+at\s+or\s+near/i,
   /relation\s+".*?"\s+does\s+not\s+exist/i,
@@ -99,7 +125,7 @@ const TECHNICAL_ERROR_PATTERNS = [
   /null\s+value\s+in\s+column/i,
   /duplicate\s+key/i,
   /at\s+[\w$.<>]+\s+\(.*?\)/i,
-  /\bat\s+(?:file:\/\/|[A-Za-z]:\\|\/).*?:\d+:\d+/i,
+  /\bat\s+(?:file:\/\/|[a-z]:\\|\/).*?:\d+:\d+/i,
   /node_modules/i,
   /webpack:\/\//i,
   /bearer\s+[a-z0-9._-]+/i,
@@ -116,7 +142,23 @@ const TECHNICAL_ERROR_PATTERNS = [
  */
 export const isSensitiveOrTechnicalMessage = (text) => {
   if (!text || typeof text !== 'string') return false;
-  return TECHNICAL_ERROR_PATTERNS.some((pattern) => pattern.test(text));
+  return hasSqlClauseSequence(text) || TECHNICAL_ERROR_PATTERNS.some((pattern) => pattern.test(text));
+};
+
+const pickContextMessage = (isStudyRoom, studyMsg, defaultMsg) => (isStudyRoom ? studyMsg : defaultMsg);
+
+const STATUS_FALLBACK_TABLE = {
+  400: ['Unable to create Study Room. Please check the entered details.', 'Unable to process request. Please check the entered details.'],
+  422: ['Unable to create Study Room. Please check the entered details.', 'Unable to process request. Please check the entered details.'],
+  401: ['Your session has expired. Please sign in again.', 'Your session has expired. Please sign in again.'],
+  403: ['You do not have permission to perform this action.', 'You do not have permission to perform this action.'],
+  404: ['Study room service was not found. Please try again later.', 'Requested resource was not found.'],
+  409: ['A study room with this name or code already exists.', 'A resource with these details already exists.'],
+  429: ['Too many requests. Please wait a moment and try again.', 'Too many requests. Please wait a moment and try again.'],
+  500: ['Unable to create Study Room right now. Please try again.', 'Unable to complete request right now. Please try again.'],
+  502: ['Unable to create Study Room right now. Please try again.', 'Unable to complete request right now. Please try again.'],
+  503: ['Unable to create Study Room right now. Please try again.', 'Unable to complete request right now. Please try again.'],
+  504: ['Unable to create Study Room right now. Please try again.', 'Unable to complete request right now. Please try again.']
 };
 
 /**
@@ -127,45 +169,28 @@ export const isSensitiveOrTechnicalMessage = (text) => {
  * @returns {string}
  */
 export const getSafeStatusFallback = (status, formContext = '') => {
-  const isStudyRoom = formContext && formContext.toLowerCase().includes('studyroom');
-
-  switch (status) {
-    case 400:
-    case 422:
-      return isStudyRoom
-        ? 'Unable to create Study Room. Please check the entered details.'
-        : 'Unable to process request. Please check the entered details.';
-    case 401:
-      return 'Your session has expired. Please sign in again.';
-    case 403:
-      return 'You do not have permission to perform this action.';
-    case 404:
-      return isStudyRoom
-        ? 'Study room service was not found. Please try again later.'
-        : 'Requested resource was not found.';
-    case 409:
-      return isStudyRoom
-        ? 'A study room with this name or code already exists.'
-        : 'A resource with these details already exists.';
-    case 429:
-      return 'Too many requests. Please wait a moment and try again.';
-    case 500:
-    case 502:
-    case 503:
-    case 504:
-      return isStudyRoom
-        ? 'Unable to create Study Room right now. Please try again.'
-        : 'Unable to complete request right now. Please try again.';
-    default:
-      if (status >= 500) {
-        return isStudyRoom
-          ? 'Unable to create Study Room right now. Please try again.'
-          : 'Unable to complete request right now. Please try again.';
-      }
-      return isStudyRoom
-        ? 'Unable to create Study Room. Please check the entered details.'
-        : 'Unable to complete request. Please try again.';
+  const isStudyRoom = Boolean(formContext?.toLowerCase().includes('studyroom'));
+  const entry = STATUS_FALLBACK_TABLE[status];
+  if (entry) {
+    return pickContextMessage(isStudyRoom, entry[0], entry[1]);
   }
+  if (status >= 500) {
+    return pickContextMessage(
+      isStudyRoom,
+      'Unable to create Study Room right now. Please try again.',
+      'Unable to complete request right now. Please try again.'
+    );
+  }
+  return pickContextMessage(
+    isStudyRoom,
+    'Unable to create Study Room. Please check the entered details.',
+    'Unable to complete request. Please try again.'
+  );
+};
+
+const stripTrailingStatusCode = (value) => {
+  const match = /\(status:\s*\d+\)$/i.exec(value);
+  return match ? value.slice(0, match.index).trimEnd() : value;
 };
 
 /**
@@ -190,10 +215,7 @@ export const sanitizeErrorMessage = (rawMessage, status = 0, formContext = '') =
   }
 
   // Remove trailing internal error codes if present, but keep human text
-  const clean = trimmed
-    .replace(/^Error:\s*/i, '')
-    .replace(/\s*\(status:\s*\d+\)$/i, '')
-    .trim();
+  const clean = stripTrailingStatusCode(trimmed.replace(/^Error:\s*/i, '')).trim();
 
   return clean || getSafeStatusFallback(status, formContext);
 };
@@ -241,6 +263,31 @@ export const logFormError = ({ form = 'Form', requestId = 'N/A', status = 'N/A',
   }
 };
 
+const parseErrorResponseBody = async (response) => {
+  try {
+    const text = await response.text();
+    if (!text?.trim()) {
+      return { parsedBody: null, rawMessage: '' };
+    }
+    try {
+      const parsedBody = JSON.parse(text);
+      const rawMessage =
+        parsedBody.message ||
+        parsedBody.error ||
+        parsedBody.detail ||
+        parsedBody.msg ||
+        (typeof parsedBody === 'string' ? parsedBody : '');
+      return { parsedBody, rawMessage };
+    } catch (_jsonErr) {
+      // Non-JSON responses (such as HTML gateways or plain text) fall back to the raw response text
+      return { parsedBody: null, rawMessage: text };
+    }
+  } catch (readErr) {
+    logger.warn('Failed to read error response body text:', readErr);
+    return { parsedBody: null, rawMessage: '' };
+  }
+};
+
 /**
  * Unified async helper for handling form API errors.
  * Safely parses JSON / non-JSON responses, extracts request IDs, sanitizes error messages,
@@ -269,26 +316,10 @@ export const handleFormApiError = async (response, error = null, options = {}) =
 
   if (response) {
     status = response.status || 0;
-    try {
-      const text = await response.text();
-      if (text && text.trim()) {
-        try {
-          parsedBody = JSON.parse(text);
-          rawMessage = parsedBody.message || 
-                       parsedBody.error || 
-                       parsedBody.detail || 
-                       parsedBody.msg || 
-                       (typeof parsedBody === 'string' ? parsedBody : '');
-        } catch (jsonErr) {
-          // Response body was not JSON (e.g. HTML or plain text)
-          rawMessage = text;
-        }
-      }
-    } catch (readErr) {
-      logger.warn('Failed to read error response body text:', readErr);
-    }
+    const bodyResult = await parseErrorResponseBody(response);
+    parsedBody = bodyResult.parsedBody;
+    rawMessage = bodyResult.rawMessage;
   } else if (error) {
-    // Caught network or client runtime error
     rawMessage = error.name === 'AbortError'
       ? 'Request timed out. Please try again.'
       : 'Network error. Please check your internet connection and try again.';

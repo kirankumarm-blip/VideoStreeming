@@ -6,8 +6,1150 @@ import { getAssetUrl, getAssetBaseUrl } from '../utils/assetUrl';
 import logger from '../utils/logger';
 import { toast } from '../context/ToastContext';
 
+let pollOptSeq = 0;
+const createPollOptionItem = (text = '') => {
+  pollOptSeq += 1;
+  return { id: `poll-opt-${pollOptSeq}`, text };
+};
+const createInitialPollOptions = () => [createPollOptionItem(), createPollOptionItem()];
+
+const sanitizeChatSender = (rawM) => {
+  if (typeof rawM.sender === 'string') return rawM.sender;
+  return rawM.user?.name || rawM.sender?.name || 'User';
+};
+
+const sanitizeChatText = (rawM) => {
+  if (typeof rawM.text === 'string') return rawM.text;
+  if (rawM.text?.text) return rawM.text.text;
+  return typeof rawM.message === 'string' ? rawM.message : '';
+};
+
+const normalizeIncomingChatMsg = (rawM) => ({
+  ...rawM,
+  id: rawM.id || Date.now(),
+  sender: sanitizeChatSender(rawM),
+  text: sanitizeChatText(rawM),
+  timeStr: typeof rawM.timeStr === 'string' ? rawM.timeStr : ''
+});
+
+const getChatBubbleColors = (role) => {
+  if (role === 'instructor') {
+    return { background: 'rgba(99, 102, 241, 0.12)', borderLeft: '3px solid #6366f1' };
+  }
+  if (role === 'system') {
+    return { background: 'rgba(245, 158, 11, 0.12)', borderLeft: '3px solid #f59e0b' };
+  }
+  return { background: 'var(--bg-primary)', borderLeft: 'none' };
+};
+
+const formatChatSenderName = (msg) => {
+  if (typeof msg.sender === 'object') {
+    return msg.sender?.name || 'User';
+  }
+  return String(msg.sender || msg.user?.name || 'User');
+};
+
+const formatChatBodyText = (msg) => {
+  if (typeof msg.text === 'object') {
+    return msg.text?.text || msg.text?.message || JSON.stringify(msg.text);
+  }
+  return String(msg.text || '');
+};
+
+const getSessionStatusBadgeColor = (status) => {
+  if (status === 'live') return '#ef4444';
+  if (status === 'upcoming') return '#3b82f6';
+  return '#64748b';
+};
+
+const WebcastTopHeader = ({ selectedClass, copySuccess, onOpenSchedule, onCopyStudentLink, t }) => (
+  <div className="webcast-header">
+    <div>
+      <div className="flex-align-center" style={{ gap: '10px' }}>
+        <span style={{ fontSize: '26px' }}>📡</span>
+        <h1 style={{ margin: 0, fontSize: '24px', fontWeight: 700, color: 'var(--text-primary)' }}>
+          {t('liveClass.adminTitle', 'Live Webcast Studio & Virtual Classroom')}
+        </h1>
+        {selectedClass?.status === 'live' && (
+          <span style={{
+            background: '#ef4444',
+            color: '#fff',
+            padding: '4px 10px',
+            borderRadius: '12px',
+            fontSize: '11px',
+            fontWeight: 700,
+            letterSpacing: '0.8px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '6px'
+          }}>
+            <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#fff', animation: 'pulse 1.5s infinite' }} />
+            <span>ON AIR</span>
+          </span>
+        )}
+      </div>
+      <p style={{ margin: '4px 0 0', color: 'var(--text-secondary)', fontSize: '14px' }}>
+        {t('liveClass.adminSubtitle', 'Broadcast high-definition interactive lectures, moderate student hand-raise doubts, and launch real-time polls.')}
+      </p>
+    </div>
+
+    <div className="flex-align-center gap-md">
+      <button
+        type="button"
+        onClick={onOpenSchedule}
+        className="btn btn-secondary flex-align-center gap-sm"
+      >
+        <span>📅</span>
+        {t('liveClass.scheduleNew', 'Schedule Webcast')}
+      </button>
+
+      <button
+        type="button"
+        onClick={onCopyStudentLink}
+        style={{
+          padding: '10px 18px',
+          borderRadius: '8px',
+          background: copySuccess ? '#10b981' : '#6366f1',
+          color: '#fff',
+          border: 'none',
+          fontWeight: 600,
+          fontSize: '14px',
+          cursor: 'pointer',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '8px',
+          transition: 'all 0.2s'
+        }}
+      >
+        <span>🔗</span>
+        {copySuccess || t('liveClass.shareStudentLink', 'Copy Student Join Link')}
+      </button>
+    </div>
+  </div>
+);
+
+const BroadcastVideoStage = ({
+  videoPreviewRef,
+  isCameraOn,
+  isScreenSharing,
+  isAudioActive,
+  isBroadcasting,
+  attendeesCount,
+  attendeesLoading,
+  attendeesUnavailable,
+  handRaisesCount,
+  onSelectHandsTab,
+  t
+}) => (
+  <div style={{
+    position: 'relative',
+    background: '#0a0a0a',
+    width: '100%',
+    aspectRatio: '16 / 9',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden'
+  }}>
+    <video
+      ref={videoPreviewRef}
+      autoPlay
+      playsInline
+      muted={isCameraOn || isScreenSharing ? true : !isAudioActive}
+      controls={!isCameraOn && !isScreenSharing}
+      loop={!isCameraOn && !isScreenSharing}
+      style={{
+        width: '100%',
+        height: '100%',
+        objectFit: (isCameraOn || isScreenSharing) ? 'cover' : 'contain',
+        transform: isCameraOn ? 'scaleX(-1)' : 'none'
+      }}
+    >
+      <track kind="captions" label="Live captions" />
+    </video>
+
+    <div style={{
+      position: 'absolute',
+      top: '16px',
+      left: '16px',
+      display: 'flex',
+      gap: '10px',
+      alignItems: 'center',
+      zIndex: 10
+    }}>
+      <span style={{
+        background: isBroadcasting ? 'rgba(239, 68, 68, 0.9)' : 'rgba(100, 116, 139, 0.8)',
+        color: '#fff',
+        padding: '6px 14px',
+        borderRadius: '8px',
+        fontSize: '12px',
+        fontWeight: 700,
+        backdropFilter: 'blur(8px)',
+        display: 'flex',
+        alignItems: 'center',
+        gap: '6px'
+      }}>
+        <span style={{
+          width: '8px',
+          height: '8px',
+          borderRadius: '50%',
+          background: '#fff',
+          animation: isBroadcasting ? 'pulse 1.2s infinite' : 'none'
+        }} />
+        {isBroadcasting ? t('liveClass.liveBadge', 'LIVE BROADCAST') : t('liveClass.readyBadge', 'STUDIO PREVIEW')}
+      </span>
+
+      <span
+        data-testid="live-mic-badge"
+        style={{
+          background: isAudioActive ? 'rgba(16, 185, 129, 0.85)' : 'rgba(239, 68, 68, 0.85)',
+          color: '#fff',
+          padding: '6px 12px',
+          borderRadius: '8px',
+          fontSize: '12px',
+          fontWeight: 600,
+          backdropFilter: 'blur(8px)',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '6px'
+        }}
+      >
+        <span>{isAudioActive ? '🎙️' : '🔇'}</span>
+        {isAudioActive ? t('liveClass.micLive', 'Mic Live') : t('liveClass.micMuted', 'Mic Muted')}
+      </span>
+
+      <span style={{
+        background: 'rgba(0, 0, 0, 0.7)',
+        color: '#fff',
+        padding: '6px 12px',
+        borderRadius: '8px',
+        fontSize: '12px',
+        fontWeight: 600,
+        backdropFilter: 'blur(8px)',
+        display: 'flex',
+        alignItems: 'center',
+        gap: '6px'
+      }}>
+        <span>👥</span>
+        {formatAttendeeDisplay(attendeesCount, attendeesLoading, attendeesUnavailable)} {t('liveClass.viewers', 'Learners')}
+      </span>
+    </div>
+
+    {handRaisesCount > 0 && (
+      <button
+        type="button"
+        onClick={onSelectHandsTab}
+        style={{
+          position: 'absolute',
+          top: '16px',
+          right: '16px',
+          background: 'rgba(245, 158, 11, 0.95)',
+          color: '#000',
+          border: 'none',
+          padding: '8px 14px',
+          borderRadius: '10px',
+          fontSize: '13px',
+          fontWeight: 700,
+          boxShadow: '0 4px 12px rgba(0,0,0,0.3)',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '8px',
+          animation: 'bounce 2s infinite',
+          cursor: 'pointer'
+        }}
+      >
+        <span>✋</span>
+        <span>{handRaisesCount} {t('liveClass.handsRaisedNotice', 'Doubt Hand Raised')}</span>
+      </button>
+    )}
+  </div>
+);
+
+const BroadcastControlsToolbar = ({
+  isCameraOn,
+  isAudioActive,
+  isScreenSharing,
+  isBroadcasting,
+  toggleCamera,
+  toggleMic,
+  toggleScreenShare,
+  onOpenPollModal,
+  toggleBroadcast,
+  t
+}) => (
+  <div style={{
+    padding: '16px 20px',
+    background: 'var(--bg-secondary)',
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: '12px',
+    borderBottom: '1px solid var(--border-color)'
+  }}>
+    <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+      <button
+        type="button"
+        onClick={toggleCamera}
+        style={{
+          padding: '10px 16px',
+          borderRadius: '8px',
+          background: isCameraOn ? '#10b981' : 'var(--bg-primary)',
+          color: isCameraOn ? '#fff' : 'var(--text-primary)',
+          border: '1px solid var(--border-color)',
+          fontWeight: 600,
+          fontSize: '13px',
+          cursor: 'pointer',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '6px'
+        }}
+      >
+        <span>{isCameraOn ? '📹' : '📷'}</span>
+        {isCameraOn ? t('liveClass.camOn', 'Camera ON') : t('liveClass.camOff', 'Webcam Off')}
+      </button>
+
+      <button
+        type="button"
+        data-testid="mic-toggle-btn"
+        onClick={toggleMic}
+        style={{
+          padding: '10px 16px',
+          borderRadius: '8px',
+          background: isAudioActive ? 'var(--bg-primary)' : '#ef4444',
+          color: isAudioActive ? 'var(--text-primary)' : '#fff',
+          border: '1px solid var(--border-color)',
+          fontWeight: 600,
+          fontSize: '13px',
+          cursor: 'pointer',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '6px'
+        }}
+      >
+        <span>{isAudioActive ? '🎙️' : '🔇'}</span>
+        {isAudioActive ? t('liveClass.micLive', 'Mic Live') : t('liveClass.micMuted', 'Mic Muted')}
+      </button>
+
+      <button
+        type="button"
+        onClick={toggleScreenShare}
+        style={{
+          padding: '10px 16px',
+          borderRadius: '8px',
+          background: isScreenSharing ? '#6366f1' : 'var(--bg-primary)',
+          color: isScreenSharing ? '#fff' : 'var(--text-primary)',
+          border: '1px solid var(--border-color)',
+          fontWeight: 600,
+          fontSize: '13px',
+          cursor: 'pointer',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '6px'
+        }}
+      >
+        <span>🖥️</span>
+        {isScreenSharing ? t('liveClass.stopSharing', 'Stop Screen') : t('liveClass.shareScreen', 'Share Screen')}
+      </button>
+    </div>
+
+    <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+      <button
+        type="button"
+        onClick={onOpenPollModal}
+        style={{
+          padding: '10px 16px',
+          borderRadius: '8px',
+          background: 'var(--bg-primary)',
+          color: 'var(--text-primary)',
+          border: '1px solid var(--border-color)',
+          fontWeight: 600,
+          fontSize: '13px',
+          cursor: 'pointer',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '6px'
+        }}
+      >
+        <span>📊</span>
+        {t('liveClass.createPoll', 'Launch Poll')}
+      </button>
+
+      <button
+        type="button"
+        onClick={toggleBroadcast}
+        style={{
+          padding: '10px 22px',
+          borderRadius: '8px',
+          background: isBroadcasting ? '#ef4444' : '#10b981',
+          color: '#fff',
+          border: 'none',
+          fontWeight: 700,
+          fontSize: '14px',
+          cursor: 'pointer',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '8px',
+          boxShadow: isBroadcasting ? '0 4px 14px rgba(239, 68, 68, 0.4)' : '0 4px 14px rgba(16, 185, 129, 0.4)'
+        }}
+      >
+        <span>{isBroadcasting ? '⏹️' : '🔴'}</span>
+        {isBroadcasting ? t('liveClass.stopBroadcast', 'End Broadcast') : t('liveClass.startBroadcast', 'Go Live Now')}
+      </button>
+    </div>
+  </div>
+);
+
+const LiveChatMessageBubble = ({ msg }) => {
+  const { background, borderLeft } = getChatBubbleColors(msg.role);
+  const senderLabel = formatChatSenderName(msg);
+  const isHost = msg.role === 'instructor' || msg.user?.role === 'instructor';
+  const timeLabel = typeof msg.timeStr === 'string' ? msg.timeStr : '';
+  const bodyLabel = formatChatBodyText(msg);
+
+  return (
+    <div style={{ padding: '10px 14px', borderRadius: '10px', background, borderLeft }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+          <span style={{ fontWeight: 700, fontSize: '13px', color: 'var(--text-primary)' }}>
+            {senderLabel}
+          </span>
+          {isHost && (
+            <span style={{ background: '#6366f1', color: '#fff', fontSize: '10px', padding: '1px 6px', borderRadius: '4px', fontWeight: 700 }}>
+              HOST
+            </span>
+          )}
+        </div>
+        <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>{timeLabel}</span>
+      </div>
+      <p style={{ margin: 0, fontSize: '13px', color: 'var(--text-secondary)', lineHeight: 1.4 }}>
+        {bodyLabel}
+      </p>
+    </div>
+  );
+};
+
+const LiveChatTabPanel = ({ chatMessages, chatInput, setChatInput, sendChatMessage, chatEndRef, t }) => (
+  <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+    <div style={{ flex: 1, padding: '16px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+      {chatMessages.length === 0 ? (
+        <div style={{ textAlign: 'center', color: 'var(--text-secondary)', marginTop: '40px', fontSize: '13px' }}>
+          {t('liveClass.emptyChat', 'Chat messages from students will appear here in real time.')}
+        </div>
+      ) : (
+        chatMessages.map((msg) => {
+          const stableKey = msg.id || msg.timestamp || `${formatChatSenderName(msg)}-${formatChatBodyText(msg)}`;
+          return <LiveChatMessageBubble key={stableKey} msg={msg} />;
+        })
+      )}
+      <div ref={chatEndRef} />
+    </div>
+
+    <form
+      onSubmit={sendChatMessage}
+      style={{
+        padding: '12px',
+        borderTop: '1px solid var(--border-color)',
+        background: 'var(--bg-primary)',
+        display: 'flex',
+        gap: '8px'
+      }}
+    >
+      <input
+        type="text"
+        value={chatInput}
+        onChange={(e) => setChatInput(e.target.value)}
+        placeholder={t('liveClass.chatInputPlaceholder', 'Send broadcast announcement or reply...')}
+        style={{
+          flex: 1,
+          padding: '10px 14px',
+          borderRadius: '8px',
+          background: 'var(--bg-secondary)',
+          border: '1px solid var(--border-color)',
+          color: 'var(--text-primary)',
+          fontSize: '13px',
+          outline: 'none'
+        }}
+      />
+      <button
+        type="submit"
+        style={{
+          padding: '10px 18px',
+          borderRadius: '8px',
+          background: '#6366f1',
+          color: '#fff',
+          border: 'none',
+          fontWeight: 600,
+          cursor: 'pointer',
+          fontSize: '13px'
+        }}
+      >
+        Send
+      </button>
+    </form>
+  </div>
+);
+
+const HandRaisesTabPanel = ({ handRaises, allowStudentToSpeak, lowerHand, t }) => (
+  <div style={{ flex: 1, padding: '16px', overflowY: 'auto' }}>
+    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+      <h3 style={{ margin: 0, fontSize: '15px', fontWeight: 700 }}>
+        ✋ {t('liveClass.handRaiseQueue', 'Student Doubt Queue')}
+      </h3>
+      <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+        {handRaises.length} {t('liveClass.waiting', 'waiting')}
+      </span>
+    </div>
+
+    {handRaises.length === 0 ? (
+      <div style={{ padding: '40px 20px', textAlign: 'center', color: 'var(--text-secondary)', fontSize: '13px' }}>
+        <div style={{ fontSize: '32px', marginBottom: '8px' }}>✋</div>
+        <p style={{ margin: 0 }}>{t('liveClass.noHands', 'No raised hands at the moment.')}</p>
+        <p style={{ margin: '6px 0 0', fontSize: '12px' }}>
+          {t('liveClass.noHandsSub', 'When students click "Raise Hand" to ask a question, they will appear here.')}
+        </p>
+      </div>
+    ) : (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+        {handRaises.map((student) => (
+          <div
+            key={student.id || student.studentId}
+            style={{
+              padding: '12px 14px',
+              background: 'var(--bg-primary)',
+              borderRadius: '10px',
+              border: '1px solid var(--border-color)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: '12px'
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+              <span style={{ fontSize: '20px' }}>{student.avatar || '🧑‍🎓'}</span>
+              <div>
+                <div style={{ fontWeight: 700, fontSize: '13px', color: 'var(--text-primary)' }}>
+                  {student.studentName}
+                </div>
+                <div style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
+                  Raised at {student.time}
+                </div>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: '6px' }}>
+              <button
+                type="button"
+                onClick={() => allowStudentToSpeak(student)}
+                style={{
+                  padding: '6px 10px',
+                  borderRadius: '6px',
+                  background: '#10b981',
+                  color: '#fff',
+                  border: 'none',
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  cursor: 'pointer'
+                }}
+              >
+                🎤 {t('liveClass.allowSpeak', 'Invite')}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => lowerHand(student.studentId)}
+                style={{
+                  padding: '6px 10px',
+                  borderRadius: '6px',
+                  background: 'var(--bg-secondary)',
+                  color: 'var(--text-secondary)',
+                  border: '1px solid var(--border-color)',
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  cursor: 'pointer'
+                }}
+              >
+                {t('liveClass.dismiss', 'Dismiss')}
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+    )}
+  </div>
+);
+
+const ActivePollCard = ({ activePoll, closeActivePoll, t }) => {
+  const isPollActive = activePoll.status === 'active';
+  const statusBg = isPollActive ? '#10b981' : '#64748b';
+  const statusText = isPollActive ? 'LIVE POLL' : 'CLOSED';
+
+  return (
+    <div style={{
+      padding: '16px',
+      background: 'var(--bg-primary)',
+      borderRadius: '12px',
+      border: '1px solid var(--border-color)'
+    }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '12px' }}>
+        <span style={{
+          background: statusBg,
+          color: '#fff',
+          fontSize: '11px',
+          padding: '2px 8px',
+          borderRadius: '6px',
+          fontWeight: 700
+        }}>
+          {statusText}
+        </span>
+
+        <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+          {activePoll.totalVotes || 0} {t('liveClass.votesCast', 'votes')}
+        </span>
+      </div>
+
+      <h4 style={{ margin: '0 0 14px', fontSize: '14px', fontWeight: 700, color: 'var(--text-primary)' }}>
+        {activePoll.question}
+      </h4>
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+        {activePoll.options?.map((opt) => {
+          const total = activePoll.totalVotes || 1;
+          const pct = Math.round(((opt.votes || 0) / total) * 100);
+          return (
+            <div key={opt.id}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', marginBottom: '4px' }}>
+                <span style={{ color: 'var(--text-primary)', fontWeight: 600 }}>{opt.text}</span>
+                <span style={{ color: 'var(--text-secondary)' }}>{opt.votes || 0} ({pct}%)</span>
+              </div>
+              <div style={{ height: '8px', background: 'var(--bg-secondary)', borderRadius: '4px', overflow: 'hidden' }}>
+                <div style={{
+                  height: '100%',
+                  width: `${pct}%`,
+                  background: '#6366f1',
+                  borderRadius: '4px',
+                  transition: 'width 0.4s ease'
+                }} />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {isPollActive && (
+        <button
+          type="button"
+          onClick={closeActivePoll}
+          style={{
+            marginTop: '16px',
+            width: '100%',
+            padding: '8px',
+            borderRadius: '6px',
+            background: 'none',
+            border: '1px solid var(--border-color)',
+            color: 'var(--text-secondary)',
+            fontSize: '12px',
+            fontWeight: 600,
+            cursor: 'pointer'
+          }}
+        >
+          {t('liveClass.closePoll', 'End Poll & Show Final Result')}
+        </button>
+      )}
+    </div>
+  );
+};
+
+const LivePollsTabPanel = ({ activePoll, onOpenPollModal, closeActivePoll, t }) => (
+  <div style={{ flex: 1, padding: '16px', overflowY: 'auto' }}>
+    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+      <h3 style={{ margin: 0, fontSize: '15px', fontWeight: 700 }}>
+        📊 {t('liveClass.pollsHeading', 'Interactive Live Polls')}
+      </h3>
+      <button
+        type="button"
+        onClick={onOpenPollModal}
+        style={{
+          padding: '6px 12px',
+          borderRadius: '6px',
+          background: '#6366f1',
+          color: '#fff',
+          border: 'none',
+          fontSize: '12px',
+          fontWeight: 600,
+          cursor: 'pointer'
+        }}
+      >
+        + {t('liveClass.newPoll', 'New Poll')}
+      </button>
+    </div>
+
+    {!activePoll ? (
+      <div style={{ padding: '40px 20px', textAlign: 'center', color: 'var(--text-secondary)', fontSize: '13px' }}>
+        <div style={{ fontSize: '32px', marginBottom: '8px' }}>📊</div>
+        <p style={{ margin: 0 }}>{t('liveClass.noActivePoll', 'No active poll right now.')}</p>
+        <p style={{ margin: '6px 0 0', fontSize: '12px' }}>
+          {t('liveClass.launchToEngage', 'Launch a quick multi-choice question to assess learner comprehension.')}
+        </p>
+      </div>
+    ) : (
+      <ActivePollCard activePoll={activePoll} closeActivePoll={closeActivePoll} t={t} />
+    )}
+  </div>
+);
+
+const WebcastSessionCard = ({ cls, isCurrent, onSelect, t }) => {
+  const statusBadgeBg = getSessionStatusBadgeColor(cls.status);
+  const attendeesText = isValidAttendeeCount(cls.attendeesCount) ? cls.attendeesCount : '—';
+
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(cls.id)}
+      style={{
+        background: isCurrent ? 'rgba(99, 102, 241, 0.08)' : 'var(--bg-primary)',
+        borderRadius: '12px',
+        border: isCurrent ? '2px solid #6366f1' : '1px solid var(--border-color)',
+        padding: '16px',
+        cursor: 'pointer',
+        transition: 'transform 0.15s, border-color 0.15s',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '10px',
+        textAlign: 'left',
+        width: '100%'
+      }}
+    >
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
+        <span style={{
+          background: statusBadgeBg,
+          color: '#fff',
+          padding: '2px 8px',
+          borderRadius: '6px',
+          fontSize: '11px',
+          fontWeight: 700,
+          textTransform: 'uppercase'
+        }}>
+          {cls.status}
+        </span>
+        <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+          👥 {attendeesText}
+        </span>
+      </div>
+
+      <h4 style={{ margin: 0, fontSize: '15px', fontWeight: 700, color: 'var(--text-primary)' }}>
+        {cls.title}
+      </h4>
+
+      <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.4 }}>
+        {cls.instructor} • {cls.category}
+      </p>
+
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 'auto', paddingTop: '8px', width: '100%' }}>
+        <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+          ⏱️ {cls.durationMinutes || 60} min
+        </span>
+        <span style={{
+          padding: '6px 12px',
+          borderRadius: '6px',
+          background: isCurrent ? '#6366f1' : 'var(--bg-secondary)',
+          color: isCurrent ? '#fff' : 'var(--text-primary)',
+          border: '1px solid var(--border-color)',
+          fontSize: '12px',
+          fontWeight: 600
+        }}>
+          {isCurrent ? t('liveClass.activeInStudio', 'Active In Studio') : t('liveClass.openStudio', 'Open Studio')}
+        </span>
+      </div>
+    </button>
+  );
+};
+
+const WebcastMetadataBanner = ({ selectedClass }) => (
+  <div style={{ padding: '20px' }}>
+    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '12px' }}>
+      <div>
+        <span style={{
+          background: 'rgba(99, 102, 241, 0.15)',
+          color: '#6366f1',
+          padding: '3px 10px',
+          borderRadius: '6px',
+          fontSize: '12px',
+          fontWeight: 700
+        }}>
+          {selectedClass?.category || 'Technology'}
+        </span>
+        <h2 style={{ margin: '8px 0 4px', fontSize: '20px', fontWeight: 700, color: 'var(--text-primary)' }}>
+          {selectedClass?.title || 'Masterclass Webcast'}
+        </h2>
+        <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: '14px' }}>
+          Instructor: <strong>{selectedClass?.instructor || 'Instructor'}</strong> ({selectedClass?.instructorRole || 'Lead'})
+        </p>
+      </div>
+
+      <div style={{ textAlign: 'right' }}>
+        <div style={{ fontSize: '13px', color: 'var(--text-secondary)' }}>
+          Duration: <strong>{selectedClass?.durationMinutes || 60} mins</strong>
+        </div>
+        <div style={{ fontSize: '13px', color: 'var(--text-secondary)', marginTop: '4px' }}>
+          Session ID: <code style={{ background: 'var(--bg-primary)', padding: '2px 6px', borderRadius: '4px' }}>{selectedClass?.id}</code>
+        </div>
+      </div>
+    </div>
+
+    <p style={{ margin: '14px 0 0', color: 'var(--text-secondary)', fontSize: '14px', lineHeight: 1.6 }}>
+      {selectedClass?.description || 'Deep dive into collaborative state and live interactive lecture streams.'}
+    </p>
+  </div>
+);
+
+const SidebarTabsHeader = ({ activeTab, setActiveTab, handRaisesCount, hasActivePoll, t }) => {
+  const tabs = [
+    { id: 'chat', icon: '💬', label: t('liveClass.tabChat', 'Live Chat'), accent: '#6366f1' },
+    { id: 'hands', icon: '✋', label: t('liveClass.tabHands', 'Raised Hands'), accent: '#f59e0b', count: handRaisesCount },
+    { id: 'polls', icon: '📊', label: t('liveClass.tabPolls', 'Live Polls'), accent: '#10b981', dot: hasActivePoll }
+  ];
+
+  return (
+    <div style={{ display: 'flex', borderBottom: '1px solid var(--border-color)', background: 'var(--bg-primary)' }}>
+      {tabs.map((tab) => {
+        const isActive = activeTab === tab.id;
+        return (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => setActiveTab(tab.id)}
+            style={{
+              flex: 1,
+              padding: '14px 8px',
+              background: isActive ? 'var(--bg-secondary)' : 'none',
+              border: 'none',
+              borderBottom: isActive ? `2px solid ${tab.accent}` : 'none',
+              color: isActive ? 'var(--text-primary)' : 'var(--text-secondary)',
+              fontWeight: 700,
+              fontSize: '13px',
+              cursor: 'pointer',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '6px'
+            }}
+          >
+            <span>{tab.icon}</span>
+            {tab.label}
+            {tab.count > 0 && (
+              <span style={{
+                background: '#f59e0b',
+                color: '#000',
+                borderRadius: '10px',
+                padding: '2px 6px',
+                fontSize: '11px',
+                fontWeight: 800
+              }}>
+                {tab.count}
+              </span>
+            )}
+            {tab.dot && (
+              <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#10b981' }} />
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+};
+
+const LaunchPollModal = ({
+  show,
+  pollQuestion,
+  setPollQuestion,
+  pollOptions,
+  setPollOptions,
+  onSubmit,
+  onClose,
+  t
+}) => {
+  if (!show) return null;
+  return (
+    <div className="admin-modal-overlay">
+      <div className="admin-modal-card animate-fade-in">
+        <h3 className="admin-modal-title">
+          📊 {t('liveClass.createPollTitle', 'Launch Live Poll to Learners')}
+        </h3>
+
+        <form onSubmit={onSubmit}>
+          <div style={{ marginBottom: '14px' }}>
+            <label htmlFor="live-poll-question" style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '6px' }}>
+              {t('liveClass.pollQuestionLabel', 'Poll Question')}
+            </label>
+            <input
+              id="live-poll-question"
+              type="text"
+              required
+              placeholder={t('liveClass.pollQuestionPlaceholder', 'e.g. Which architectural pattern do you prefer?')}
+              value={pollQuestion}
+              onChange={(e) => setPollQuestion(e.target.value)}
+              style={{
+                width: '100%',
+                padding: '10px 12px',
+                borderRadius: '8px',
+                background: 'var(--bg-primary)',
+                border: '1px solid var(--border-color)',
+                color: 'var(--text-primary)',
+                boxSizing: 'border-box'
+              }}
+            />
+          </div>
+
+          <div style={{ marginBottom: '16px' }}>
+            <span style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '6px' }}>
+              {t('liveClass.pollOptionsLabel', 'Options')}
+            </span>
+            {pollOptions.map((optItem, optIdx) => (
+              <div key={optItem.id} style={{ display: 'flex', gap: '8px', marginBottom: '8px' }}>
+                <input
+                  type="text"
+                  required
+                  aria-label={`Option ${optIdx + 1}`}
+                  placeholder={`Option ${optIdx + 1}`}
+                  value={optItem.text}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setPollOptions((prev) => prev.map((item) => (item.id === optItem.id ? { ...item, text: val } : item)));
+                  }}
+                  style={{
+                    flex: 1,
+                    padding: '8px 12px',
+                    borderRadius: '6px',
+                    background: 'var(--bg-primary)',
+                    border: '1px solid var(--border-color)',
+                    color: 'var(--text-primary)'
+                  }}
+                />
+                {pollOptions.length > 2 && (
+                  <button
+                    type="button"
+                    aria-label={`Remove option ${optIdx + 1}`}
+                    onClick={() => setPollOptions((prev) => prev.filter((item) => item.id !== optItem.id))}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      color: '#ef4444',
+                      cursor: 'pointer',
+                      fontSize: '16px'
+                    }}
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
+            ))}
+
+            {pollOptions.length < 4 && (
+              <button
+                type="button"
+                onClick={() => setPollOptions((prev) => [...prev, createPollOptionItem()])}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  color: '#6366f1',
+                  fontSize: '13px',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  padding: 0
+                }}
+              >
+                + {t('liveClass.addOption', 'Add another option')}
+              </button>
+            )}
+          </div>
+
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+            <button
+              type="button"
+              onClick={onClose}
+              style={{
+                padding: '8px 16px',
+                borderRadius: '8px',
+                background: 'var(--bg-primary)',
+                color: 'var(--text-primary)',
+                border: '1px solid var(--border-color)',
+                cursor: 'pointer'
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              style={{
+                padding: '8px 18px',
+                borderRadius: '8px',
+                background: '#6366f1',
+                color: '#fff',
+                border: 'none',
+                fontWeight: 600,
+                cursor: 'pointer'
+              }}
+            >
+              {t('liveClass.broadcastPollBtn', 'Broadcast to Classroom')}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};
+
+const ScheduleWebcastModal = ({ show, scheduleForm, setScheduleForm, onSubmit, onClose, t }) => {
+  if (!show) return null;
+  const fieldStyle = {
+    width: '100%',
+    padding: '8px 12px',
+    borderRadius: '6px',
+    background: 'var(--bg-primary)',
+    border: '1px solid var(--border-color)',
+    color: 'var(--text-primary)',
+    boxSizing: 'border-box'
+  };
+
+  return (
+    <div className="admin-modal-overlay">
+      <div className="admin-modal-card animate-fade-in" style={{ maxWidth: '520px' }}>
+        <h3 className="admin-modal-title">
+          📅 {t('liveClass.scheduleWebcastTitle', 'Schedule New Virtual Webcast')}
+        </h3>
+
+        <form onSubmit={onSubmit}>
+          <div style={{ marginBottom: '12px' }}>
+            <label htmlFor="schedule-webcast-title" style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '6px' }}>
+              {t('liveClass.webcastTitleLabel', 'Webcast Title')}
+            </label>
+            <input
+              id="schedule-webcast-title"
+              type="text"
+              required
+              placeholder="e.g. Next.js 14 Server Actions & Real-Time Sync"
+              value={scheduleForm.title}
+              onChange={(e) => setScheduleForm({ ...scheduleForm, title: e.target.value })}
+              style={fieldStyle}
+            />
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '12px' }}>
+            <div>
+              <label htmlFor="schedule-webcast-instructor" style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '6px' }}>
+                {t('liveClass.instructorLabel', 'Instructor')}
+              </label>
+              <input
+                id="schedule-webcast-instructor"
+                type="text"
+                required
+                value={scheduleForm.instructor}
+                onChange={(e) => setScheduleForm({ ...scheduleForm, instructor: e.target.value })}
+                style={fieldStyle}
+              />
+            </div>
+
+            <div>
+              <label htmlFor="schedule-webcast-category" style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '6px' }}>
+                {t('liveClass.categoryLabel', 'Category')}
+              </label>
+              <select
+                id="schedule-webcast-category"
+                value={scheduleForm.category}
+                onChange={(e) => setScheduleForm({ ...scheduleForm, category: e.target.value })}
+                style={fieldStyle}
+              >
+                <option value="Technology">Technology</option>
+                <option value="Science">Science</option>
+                <option value="Design">Design</option>
+                <option value="Business">Business</option>
+              </select>
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '12px' }}>
+            <div>
+              <label htmlFor="schedule-webcast-datetime" style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '6px' }}>
+                {t('liveClass.dateTimeLabel', 'Date & Time')}
+              </label>
+              <input
+                id="schedule-webcast-datetime"
+                type="datetime-local"
+                value={scheduleForm.scheduledAt}
+                onChange={(e) => setScheduleForm({ ...scheduleForm, scheduledAt: e.target.value })}
+                style={fieldStyle}
+              />
+            </div>
+
+            <div>
+              <label htmlFor="schedule-webcast-duration" style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '6px' }}>
+                {t('liveClass.durationLabel', 'Duration (mins)')}
+              </label>
+              <input
+                id="schedule-webcast-duration"
+                type="number"
+                min="15"
+                max="180"
+                value={scheduleForm.durationMinutes}
+                onChange={(e) => setScheduleForm({ ...scheduleForm, durationMinutes: e.target.value })}
+                style={fieldStyle}
+              />
+            </div>
+          </div>
+
+          <div style={{ marginBottom: '16px' }}>
+            <label htmlFor="schedule-webcast-description" style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '6px' }}>
+              {t('liveClass.descriptionLabel', 'Description')}
+            </label>
+            <textarea
+              id="schedule-webcast-description"
+              rows="3"
+              placeholder="Outline topics covered, prerequisites, and learning objectives..."
+              value={scheduleForm.description}
+              onChange={(e) => setScheduleForm({ ...scheduleForm, description: e.target.value })}
+              style={fieldStyle}
+            />
+          </div>
+
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+            <button
+              type="button"
+              onClick={onClose}
+              style={{
+                padding: '8px 16px',
+                borderRadius: '8px',
+                background: 'var(--bg-primary)',
+                color: 'var(--text-primary)',
+                border: '1px solid var(--border-color)',
+                cursor: 'pointer'
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              style={{
+                padding: '8px 18px',
+                borderRadius: '8px',
+                background: '#6366f1',
+                color: '#fff',
+                border: 'none',
+                fontWeight: 600,
+                cursor: 'pointer'
+              }}
+            >
+              {t('liveClass.saveScheduleBtn', 'Save & Publish Webcast')}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};
+
 export const isValidAttendeeCount = (val) => {
-  return typeof val === 'number' && !isNaN(val) && isFinite(val) && val >= 0;
+  return typeof val === 'number' && !Number.isNaN(val) && Number.isFinite(val) && val >= 0;
 };
 
 export const formatAttendeeDisplay = (count, isLoading, isUnavailable) => {
@@ -44,7 +1186,7 @@ const LiveWebcasts = ({ theme }) => {
 
   const [classes, setClasses] = useState([]);
   const [selectedClass, setSelectedClass] = useState(null);
-  const [, setLoading] = useState(true);
+  const [loading, setLoading] = useState(true);
 
   // Studio controls
   const [isCameraOn, setIsCameraOn] = useState(false);
@@ -66,7 +1208,7 @@ const LiveWebcasts = ({ theme }) => {
   // Create Poll Modal
   const [showPollModal, setShowPollModal] = useState(false);
   const [pollQuestion, setPollQuestion] = useState('');
-  const [pollOptions, setPollOptions] = useState(['', '']);
+  const [pollOptions, setPollOptions] = useState(createInitialPollOptions);
 
   // Schedule Class Modal
   const [showScheduleModal, setShowScheduleModal] = useState(false);
@@ -131,7 +1273,7 @@ const LiveWebcasts = ({ theme }) => {
 
   // Broadcast to WebSocket and cross-tab BroadcastChannel
   const sendSocketMessage = (payload) => {
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
       try {
         wsRef.current.send(JSON.stringify(payload));
       } catch (e) {
@@ -147,86 +1289,103 @@ const LiveWebcasts = ({ theme }) => {
     }
   };
 
+  const applyAttendeeMetric = (rawCount) => {
+    if (isValidAttendeeCount(rawCount)) {
+      setAttendeesCount(rawCount);
+      setAttendeesUnavailable(false);
+    } else if (rawCount === null || rawCount === undefined) {
+      setAttendeesUnavailable(true);
+    }
+    setAttendeesLoading(false);
+  };
+
+  const appendIncomingChatMessage = (rawM) => {
+    if (!rawM) return;
+    const safeM = normalizeIncomingChatMsg(rawM);
+    setChatMessages((prev) => {
+      if (prev.some((m) => m.id === safeM.id || (m.timestamp && m.timestamp === safeM.timestamp))) return prev;
+      return [...prev, safeM];
+    });
+  };
+
+  const handleIncomingWebRtcMessage = (msg) => {
+    if (msg.type === 'REQUEST_STREAM') {
+      const studentId = msg.studentId || msg.from;
+      if (studentId && mediaStreamRef.current) {
+        void handleStudentStreamRequest(studentId);
+      }
+      return true;
+    }
+    const pc = peerConnectionsRef.current.get(msg.from);
+    if (msg.type === 'WEBRTC_ANSWER' && pc && msg.answer) {
+      pc.setRemoteDescription(new RTCSessionDescription(msg.answer)).catch((err) => {
+        logger.warn('Set remote description error:', err);
+      });
+      return true;
+    }
+    if (msg.type === 'WEBRTC_ICE_CANDIDATE' && pc && msg.candidate) {
+      pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch((err) => {
+        logger.warn('Add ice candidate error:', err);
+      });
+      return true;
+    }
+    return false;
+  };
+
+  const dispatchStateMessage = (msg) => {
+    if (msg.type === 'LIVE_CLASS_STATE') {
+      applyAttendeeMetric(msg.liveClass?.attendeesCount);
+      setHandRaises(msg.liveClass?.handRaises || []);
+      setActivePoll(msg.liveClass?.activePoll || null);
+      setChatMessages(msg.liveClass?.chatMessages || []);
+      return true;
+    }
+    if (msg.type === 'ATTENDEE_UPDATE') {
+      applyAttendeeMetric(msg.attendeesCount);
+      return true;
+    }
+    if (msg.type === 'LIVE_CHAT_MESSAGE') {
+      appendIncomingChatMessage(msg.message || msg);
+      return true;
+    }
+    if (msg.type === 'CLASS_STATUS_CHANGED') {
+      setSelectedClass((prev) => (prev ? { ...prev, status: msg.status } : prev));
+      setIsBroadcasting(msg.status === 'live');
+      return true;
+    }
+    return false;
+  };
+
+  const dispatchInteractionMessage = (msg) => {
+    if (msg.type === 'RAISE_HAND') {
+      setHandRaises((prev) => (prev.some((h) => h.studentId === msg.student.studentId) ? prev : [...prev, msg.student]));
+      return;
+    }
+    if (msg.type === 'LOWER_HAND') {
+      setHandRaises((prev) => prev.filter((h) => h.studentId !== msg.studentId));
+      return;
+    }
+    if (msg.type === 'HAND_QUEUE_UPDATED') {
+      setHandRaises(msg.handRaises || []);
+      return;
+    }
+    if (msg.type === 'POLL_LAUNCHED' || msg.type === 'POLL_CLOSED') {
+      setActivePoll(msg.poll);
+      return;
+    }
+    if ((msg.type === 'POLL_UPDATED' || msg.type === 'VOTE_POLL') && msg.poll) {
+      setActivePoll(msg.poll);
+    }
+  };
+
   // Central handler for incoming socket / broadcast messages
   const handleIncomingMessage = (msg) => {
     if (!msg || typeof msg !== 'object') return;
     try {
-      if (msg.type === 'LIVE_CLASS_STATE') {
-        const rawCount = msg.liveClass?.attendeesCount;
-        if (isValidAttendeeCount(rawCount)) {
-          setAttendeesCount(rawCount);
-          setAttendeesUnavailable(false);
-        } else if (rawCount === null || rawCount === undefined) {
-          setAttendeesUnavailable(true);
-        }
-        setAttendeesLoading(false);
-        setHandRaises(msg.liveClass?.handRaises || []);
-        setActivePoll(msg.liveClass?.activePoll || null);
-        setChatMessages(msg.liveClass?.chatMessages || []);
-      } else if (msg.type === 'ATTENDEE_UPDATE') {
-        const rawCount = msg.attendeesCount;
-        if (isValidAttendeeCount(rawCount)) {
-          setAttendeesCount(rawCount);
-          setAttendeesUnavailable(false);
-        } else if (rawCount === null || rawCount === undefined) {
-          setAttendeesUnavailable(true);
-        }
-        setAttendeesLoading(false);
-      } else if (msg.type === 'LIVE_CHAT_MESSAGE') {
-        const rawM = msg.message || msg;
-        if (rawM) {
-          const safeM = {
-            ...rawM,
-            id: rawM.id || Date.now(),
-            sender: typeof rawM.sender === 'string' ? rawM.sender : (rawM.user?.name || rawM.sender?.name || 'User'),
-            text: typeof rawM.text === 'string' ? rawM.text : (rawM.text?.text || (typeof rawM.message === 'string' ? rawM.message : '')),
-            timeStr: typeof rawM.timeStr === 'string' ? rawM.timeStr : ''
-          };
-          setChatMessages(prev => {
-            if (prev.some(m => m.id === safeM.id || (m.timestamp && m.timestamp === safeM.timestamp))) return prev;
-            return [...prev, safeM];
-          });
-        }
-      } else if (msg.type === 'RAISE_HAND') {
-        setHandRaises(prev => {
-          if (prev.some(h => h.studentId === msg.student.studentId)) return prev;
-          return [...prev, msg.student];
-        });
-      } else if (msg.type === 'LOWER_HAND') {
-        setHandRaises(prev => prev.filter(h => h.studentId !== msg.studentId));
-      } else if (msg.type === 'HAND_QUEUE_UPDATED') {
-        setHandRaises(msg.handRaises || []);
-      } else if (msg.type === 'POLL_LAUNCHED') {
-        setActivePoll(msg.poll);
-      } else if (msg.type === 'POLL_UPDATED' || msg.type === 'VOTE_POLL') {
-        if (msg.poll) setActivePoll(msg.poll);
-      } else if (msg.type === 'POLL_CLOSED') {
-        setActivePoll(msg.poll);
-      } else if (msg.type === 'CLASS_STATUS_CHANGED') {
-        setSelectedClass(prev => prev ? { ...prev, status: msg.status } : prev);
-        setIsBroadcasting(msg.status === 'live');
-      } else if (msg.type === 'REQUEST_STREAM') {
-        const studentId = msg.studentId || msg.from;
-        if (studentId && mediaStreamRef.current) {
-          handleStudentStreamRequest(studentId);
-        }
-      } else if (msg.type === 'WEBRTC_ANSWER') {
-        const studentId = msg.from;
-        const pc = peerConnectionsRef.current.get(studentId);
-        if (pc && msg.answer) {
-          pc.setRemoteDescription(new RTCSessionDescription(msg.answer)).catch(err => {
-            logger.warn('Set remote description error:', err);
-          });
-        }
-      } else if (msg.type === 'WEBRTC_ICE_CANDIDATE') {
-        const studentId = msg.from;
-        const pc = peerConnectionsRef.current.get(studentId);
-        if (pc && msg.candidate) {
-          pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(err => {
-            logger.warn('Add ice candidate error:', err);
-          });
-        }
+      if (dispatchStateMessage(msg) || handleIncomingWebRtcMessage(msg)) {
+        return;
       }
+      dispatchInteractionMessage(msg);
     } catch (err) {
       console.error('Incoming message handle error', err);
     }
@@ -271,7 +1430,7 @@ const LiveWebcasts = ({ theme }) => {
           setClasses(data);
           if (!selectedClass) {
             const liveOne = data.find(c => c.status === 'live') || data[0];
-            loadClassDetails(liveOne.id);
+            await loadClassDetails(liveOne.id);
           }
           return;
         }
@@ -528,6 +1687,7 @@ const LiveWebcasts = ({ theme }) => {
             audio: true
           });
         } catch (mediaErr) {
+          logger.warn('Audio track unavailable, falling back to video-only camera capture:', mediaErr);
           stream = await navigator.mediaDevices.getUserMedia({
             video: { width: { ideal: 1280 }, height: { ideal: 720 } },
             audio: false
@@ -580,6 +1740,7 @@ const LiveWebcasts = ({ theme }) => {
         try {
           stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
         } catch (displayErr) {
+          logger.warn('Display audio unavailable, falling back to video-only screen share:', displayErr);
           stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
         }
         stream.getAudioTracks().forEach(t => {
@@ -713,7 +1874,7 @@ const LiveWebcasts = ({ theme }) => {
   const launchPoll = async (e) => {
     e.preventDefault();
     if (!pollQuestion.trim() || !selectedClass) return;
-    const cleanOptions = pollOptions.filter(o => o.trim().length > 0);
+    const cleanOptions = pollOptions.map((o) => o.text.trim()).filter((txt) => txt.length > 0);
     if (cleanOptions.length < 2) {
       toast.warn(t('liveClass.minOptionsAlert', 'Please provide at least 2 options for the poll.'));
       return;
@@ -734,7 +1895,7 @@ const LiveWebcasts = ({ theme }) => {
     setActivePoll(newPoll);
     setShowPollModal(false);
     setPollQuestion('');
-    setPollOptions(['', '']);
+    setPollOptions(createInitialPollOptions());
     setActiveTab('polls');
 
     sendSocketMessage({
@@ -802,75 +1963,20 @@ const LiveWebcasts = ({ theme }) => {
     const url = isLiveHosted
       ? `${window.location.origin}/VideoStreeming/#/live/${selectedClass.id}`
       : `http://localhost:3001/#/live/${selectedClass.id}`;
-    navigator.clipboard.writeText(url);
+    void navigator.clipboard?.writeText(url);
     setCopySuccess(t('liveClass.linkCopied', 'Copied Student Link!'));
     setTimeout(() => setCopySuccess(''), 3000);
   };
 
   return (
-    <div className="webcast-container">
-      {/* Top Header */}
-      <div className="webcast-header">
-        <div>
-          <div className="flex-align-center" style={{ gap: '10px' }}>
-            <span style={{ fontSize: '26px' }}>📡</span>
-            <h1 style={{ margin: 0, fontSize: '24px', fontWeight: 700, color: 'var(--text-primary)' }}>
-              {t('liveClass.adminTitle', 'Live Webcast Studio & Virtual Classroom')}
-            </h1>
-            {selectedClass?.status === 'live' && (
-              <span style={{
-                background: '#ef4444',
-                color: '#fff',
-                padding: '4px 10px',
-                borderRadius: '12px',
-                fontSize: '11px',
-                fontWeight: 700,
-                letterSpacing: '0.8px',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px'
-              }}>
-                <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#fff', animation: 'pulse 1.5s infinite' }} />
-                ON AIR
-              </span>
-            )}
-          </div>
-          <p style={{ margin: '4px 0 0', color: 'var(--text-secondary)', fontSize: '14px' }}>
-            {t('liveClass.adminSubtitle', 'Broadcast high-definition interactive lectures, moderate student hand-raise doubts, and launch real-time polls.')}
-          </p>
-        </div>
-
-        <div className="flex-align-center gap-md">
-          <button
-            onClick={() => setShowScheduleModal(true)}
-            className="btn btn-secondary flex-align-center gap-sm"
-          >
-            <span>📅</span>
-            {t('liveClass.scheduleNew', 'Schedule Webcast')}
-          </button>
-
-          <button
-            onClick={copyStudentLink}
-            style={{
-              padding: '10px 18px',
-              borderRadius: '8px',
-              background: copySuccess ? '#10b981' : '#6366f1',
-              color: '#fff',
-              border: 'none',
-              fontWeight: 600,
-              fontSize: '14px',
-              cursor: 'pointer',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px',
-              transition: 'all 0.2s'
-            }}
-          >
-            <span>🔗</span>
-            {copySuccess || t('liveClass.shareStudentLink', 'Copy Student Join Link')}
-          </button>
-        </div>
-      </div>
+    <div className="webcast-container" aria-busy={loading}>
+      <WebcastTopHeader
+        selectedClass={selectedClass}
+        copySuccess={copySuccess}
+        onOpenSchedule={() => setShowScheduleModal(true)}
+        onCopyStudentLink={copyStudentLink}
+        t={t}
+      />
 
       {/* Main Studio Grid */}
       <div style={{
@@ -888,282 +1994,34 @@ const LiveWebcasts = ({ theme }) => {
           display: 'flex',
           flexDirection: 'column'
         }}>
-          {/* Video Container */}
-          <div style={{
-            position: 'relative',
-            background: '#0a0a0a',
-            width: '100%',
-            aspectRatio: '16 / 9',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            overflow: 'hidden'
-          }}>
-            <video
-              ref={videoPreviewRef}
-              autoPlay
-              playsInline
-              muted={isCameraOn || isScreenSharing ? true : !isAudioActive}
-              controls={!isCameraOn && !isScreenSharing}
-              loop={!isCameraOn && !isScreenSharing}
-              style={{
-                width: '100%',
-                height: '100%',
-                objectFit: (isCameraOn || isScreenSharing) ? 'cover' : 'contain',
-                transform: isCameraOn ? 'scaleX(-1)' : 'none'
-              }}
-            />
+          <BroadcastVideoStage
+            videoPreviewRef={videoPreviewRef}
+            isCameraOn={isCameraOn}
+            isScreenSharing={isScreenSharing}
+            isAudioActive={isAudioActive}
+            isBroadcasting={isBroadcasting}
+            attendeesCount={attendeesCount}
+            attendeesLoading={attendeesLoading}
+            attendeesUnavailable={attendeesUnavailable}
+            handRaisesCount={handRaises.length}
+            onSelectHandsTab={() => setActiveTab('hands')}
+            t={t}
+          />
 
-            {/* Live Indicator Overlay */}
-            <div style={{
-              position: 'absolute',
-              top: '16px',
-              left: '16px',
-              display: 'flex',
-              gap: '10px',
-              alignItems: 'center',
-              zIndex: 10
-            }}>
-              <span style={{
-                background: isBroadcasting ? 'rgba(239, 68, 68, 0.9)' : 'rgba(100, 116, 139, 0.8)',
-                color: '#fff',
-                padding: '6px 14px',
-                borderRadius: '8px',
-                fontSize: '12px',
-                fontWeight: 700,
-                backdropFilter: 'blur(8px)',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px'
-              }}>
-                <span style={{
-                  width: '8px',
-                  height: '8px',
-                  borderRadius: '50%',
-                  background: '#fff',
-                  animation: isBroadcasting ? 'pulse 1.2s infinite' : 'none'
-                }} />
-                {isBroadcasting ? t('liveClass.liveBadge', 'LIVE BROADCAST') : t('liveClass.readyBadge', 'STUDIO PREVIEW')}
-              </span>
+          <BroadcastControlsToolbar
+            isCameraOn={isCameraOn}
+            isAudioActive={isAudioActive}
+            isScreenSharing={isScreenSharing}
+            isBroadcasting={isBroadcasting}
+            toggleCamera={toggleCamera}
+            toggleMic={toggleMic}
+            toggleScreenShare={toggleScreenShare}
+            onOpenPollModal={() => setShowPollModal(true)}
+            toggleBroadcast={toggleBroadcast}
+            t={t}
+          />
 
-              {/* Microphone Status Badge driven by audio track state */}
-              <span
-                data-testid="live-mic-badge"
-                style={{
-                  background: isAudioActive ? 'rgba(16, 185, 129, 0.85)' : 'rgba(239, 68, 68, 0.85)',
-                  color: '#fff',
-                  padding: '6px 12px',
-                  borderRadius: '8px',
-                  fontSize: '12px',
-                  fontWeight: 600,
-                  backdropFilter: 'blur(8px)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '6px'
-                }}
-              >
-                <span>{isAudioActive ? '🎙️' : '🔇'}</span>
-                {isAudioActive ? t('liveClass.micLive', 'Mic Live') : t('liveClass.micMuted', 'Mic Muted')}
-              </span>
-
-              <span style={{
-                background: 'rgba(0, 0, 0, 0.7)',
-                color: '#fff',
-                padding: '6px 12px',
-                borderRadius: '8px',
-                fontSize: '12px',
-                fontWeight: 600,
-                backdropFilter: 'blur(8px)',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px'
-              }}>
-                <span>👥</span>
-                {formatAttendeeDisplay(attendeesCount, attendeesLoading, attendeesUnavailable)} {t('liveClass.viewers', 'Learners')}
-              </span>
-            </div>
-
-            {/* Hand-raise Alert Banner on Stream */}
-            {handRaises.length > 0 && (
-              <div style={{
-                position: 'absolute',
-                top: '16px',
-                right: '16px',
-                background: 'rgba(245, 158, 11, 0.95)',
-                color: '#000',
-                padding: '8px 14px',
-                borderRadius: '10px',
-                fontSize: '13px',
-                fontWeight: 700,
-                boxShadow: '0 4px 12px rgba(0,0,0,0.3)',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '8px',
-                animation: 'bounce 2s infinite',
-                cursor: 'pointer'
-              }}
-              onClick={() => setActiveTab('hands')}
-              >
-                <span>✋</span>
-                <span>{handRaises.length} {t('liveClass.handsRaisedNotice', 'Doubt Hand Raised')}</span>
-              </div>
-            )}
-          </div>
-
-          {/* Broadcast Studio Controls Toolbar */}
-          <div style={{
-            padding: '16px 20px',
-            background: 'var(--bg-secondary)',
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: '12px',
-            borderBottom: '1px solid var(--border-color)'
-          }}>
-            <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
-              <button
-                onClick={toggleCamera}
-                style={{
-                  padding: '10px 16px',
-                  borderRadius: '8px',
-                  background: isCameraOn ? '#10b981' : 'var(--bg-primary)',
-                  color: isCameraOn ? '#fff' : 'var(--text-primary)',
-                  border: '1px solid var(--border-color)',
-                  fontWeight: 600,
-                  fontSize: '13px',
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '6px'
-                }}
-              >
-                <span>{isCameraOn ? '📹' : '📷'}</span>
-                {isCameraOn ? t('liveClass.camOn', 'Camera ON') : t('liveClass.camOff', 'Webcam Off')}
-              </button>
-
-              <button
-                data-testid="mic-toggle-btn"
-                onClick={toggleMic}
-                style={{
-                  padding: '10px 16px',
-                  borderRadius: '8px',
-                  background: isAudioActive ? 'var(--bg-primary)' : '#ef4444',
-                  color: isAudioActive ? 'var(--text-primary)' : '#fff',
-                  border: '1px solid var(--border-color)',
-                  fontWeight: 600,
-                  fontSize: '13px',
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '6px'
-                }}
-              >
-                <span>{isAudioActive ? '🎙️' : '🔇'}</span>
-                {isAudioActive ? t('liveClass.micLive', 'Mic Live') : t('liveClass.micMuted', 'Mic Muted')}
-              </button>
-
-              <button
-                onClick={toggleScreenShare}
-                style={{
-                  padding: '10px 16px',
-                  borderRadius: '8px',
-                  background: isScreenSharing ? '#6366f1' : 'var(--bg-primary)',
-                  color: isScreenSharing ? '#fff' : 'var(--text-primary)',
-                  border: '1px solid var(--border-color)',
-                  fontWeight: 600,
-                  fontSize: '13px',
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '6px'
-                }}
-              >
-                <span>🖥️</span>
-                {isScreenSharing ? t('liveClass.stopSharing', 'Stop Screen') : t('liveClass.shareScreen', 'Share Screen')}
-              </button>
-            </div>
-
-            <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
-              <button
-                onClick={() => setShowPollModal(true)}
-                style={{
-                  padding: '10px 16px',
-                  borderRadius: '8px',
-                  background: 'var(--bg-primary)',
-                  color: 'var(--text-primary)',
-                  border: '1px solid var(--border-color)',
-                  fontWeight: 600,
-                  fontSize: '13px',
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '6px'
-                }}
-              >
-                <span>📊</span>
-                {t('liveClass.createPoll', 'Launch Poll')}
-              </button>
-
-              <button
-                onClick={toggleBroadcast}
-                style={{
-                  padding: '10px 22px',
-                  borderRadius: '8px',
-                  background: isBroadcasting ? '#ef4444' : '#10b981',
-                  color: '#fff',
-                  border: 'none',
-                  fontWeight: 700,
-                  fontSize: '14px',
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '8px',
-                  boxShadow: isBroadcasting ? '0 4px 14px rgba(239, 68, 68, 0.4)' : '0 4px 14px rgba(16, 185, 129, 0.4)'
-                }}
-              >
-                <span>{isBroadcasting ? '⏹️' : '🔴'}</span>
-                {isBroadcasting ? t('liveClass.stopBroadcast', 'End Broadcast') : t('liveClass.startBroadcast', 'Go Live Now')}
-              </button>
-            </div>
-          </div>
-
-          {/* Current Webcast Metadata Info */}
-          <div style={{ padding: '20px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '12px' }}>
-              <div>
-                <span style={{
-                  background: 'rgba(99, 102, 241, 0.15)',
-                  color: '#6366f1',
-                  padding: '3px 10px',
-                  borderRadius: '6px',
-                  fontSize: '12px',
-                  fontWeight: 700
-                }}>
-                  {selectedClass?.category || 'Technology'}
-                </span>
-                <h2 style={{ margin: '8px 0 4px', fontSize: '20px', fontWeight: 700, color: 'var(--text-primary)' }}>
-                  {selectedClass?.title || 'Masterclass Webcast'}
-                </h2>
-                <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: '14px' }}>
-                  Instructor: <strong>{selectedClass?.instructor || 'Instructor'}</strong> ({selectedClass?.instructorRole || 'Lead'})
-                </p>
-              </div>
-
-              <div style={{ textAlign: 'right' }}>
-                <div style={{ fontSize: '13px', color: 'var(--text-secondary)' }}>
-                  Duration: <strong>{selectedClass?.durationMinutes || 60} mins</strong>
-                </div>
-                <div style={{ fontSize: '13px', color: 'var(--text-secondary)', marginTop: '4px' }}>
-                  Session ID: <code style={{ background: 'var(--bg-primary)', padding: '2px 6px', borderRadius: '4px' }}>{selectedClass?.id}</code>
-                </div>
-              </div>
-            </div>
-
-            <p style={{ margin: '14px 0 0', color: 'var(--text-secondary)', fontSize: '14px', lineHeight: 1.6 }}>
-              {selectedClass?.description || 'Deep dive into collaborative state and live interactive lecture streams.'}
-            </p>
-          </div>
+          <WebcastMetadataBanner selectedClass={selectedClass} />
         </div>
 
         {/* Right: Live Interactive Sidebar (Tabs: Chat, Hand-Raises, Polls) */}
@@ -1176,403 +2034,41 @@ const LiveWebcasts = ({ theme }) => {
           height: '700px',
           overflow: 'hidden'
         }}>
-          {/* Sidebar Tab Header */}
-          <div style={{
-            display: 'flex',
-            borderBottom: '1px solid var(--border-color)',
-            background: 'var(--bg-primary)'
-          }}>
-            <button
-              onClick={() => setActiveTab('chat')}
-              style={{
-                flex: 1,
-                padding: '14px 8px',
-                background: activeTab === 'chat' ? 'var(--bg-secondary)' : 'none',
-                border: 'none',
-                borderBottom: activeTab === 'chat' ? '2px solid #6366f1' : 'none',
-                color: activeTab === 'chat' ? 'var(--text-primary)' : 'var(--text-secondary)',
-                fontWeight: 700,
-                fontSize: '13px',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '6px'
-              }}
-            >
-              <span>💬</span>
-              {t('liveClass.tabChat', 'Live Chat')}
-            </button>
+          <SidebarTabsHeader
+            activeTab={activeTab}
+            setActiveTab={setActiveTab}
+            handRaisesCount={handRaises.length}
+            hasActivePoll={Boolean(activePoll)}
+            t={t}
+          />
 
-            <button
-              onClick={() => setActiveTab('hands')}
-              style={{
-                flex: 1,
-                padding: '14px 8px',
-                background: activeTab === 'hands' ? 'var(--bg-secondary)' : 'none',
-                border: 'none',
-                borderBottom: activeTab === 'hands' ? '2px solid #f59e0b' : 'none',
-                color: activeTab === 'hands' ? 'var(--text-primary)' : 'var(--text-secondary)',
-                fontWeight: 700,
-                fontSize: '13px',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '6px'
-              }}
-            >
-              <span>✋</span>
-              {t('liveClass.tabHands', 'Raised Hands')}
-              {handRaises.length > 0 && (
-                <span style={{
-                  background: '#f59e0b',
-                  color: '#000',
-                  borderRadius: '10px',
-                  padding: '2px 6px',
-                  fontSize: '11px',
-                  fontWeight: 800
-                }}>
-                  {handRaises.length}
-                </span>
-              )}
-            </button>
-
-            <button
-              onClick={() => setActiveTab('polls')}
-              style={{
-                flex: 1,
-                padding: '14px 8px',
-                background: activeTab === 'polls' ? 'var(--bg-secondary)' : 'none',
-                border: 'none',
-                borderBottom: activeTab === 'polls' ? '2px solid #10b981' : 'none',
-                color: activeTab === 'polls' ? 'var(--text-primary)' : 'var(--text-secondary)',
-                fontWeight: 700,
-                fontSize: '13px',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '6px'
-              }}
-            >
-              <span>📊</span>
-              {t('liveClass.tabPolls', 'Live Polls')}
-              {activePoll && (
-                <span style={{
-                  width: '8px',
-                  height: '8px',
-                  borderRadius: '50%',
-                  background: '#10b981'
-                }} />
-              )}
-            </button>
-          </div>
-
-          {/* Tab 1: Live Chat Content */}
           {activeTab === 'chat' && (
-            <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-              <div style={{
-                flex: 1,
-                padding: '16px',
-                overflowY: 'auto',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '12px'
-              }}>
-                {chatMessages.length === 0 ? (
-                  <div style={{ textAlign: 'center', color: 'var(--text-secondary)', marginTop: '40px', fontSize: '13px' }}>
-                    {t('liveClass.emptyChat', 'Chat messages from students will appear here in real time.')}
-                  </div>
-                ) : (
-                  chatMessages.map((msg, idx) => (
-                    <div
-                      key={idx}
-                      style={{
-                        padding: '10px 14px',
-                        borderRadius: '10px',
-                        background: msg.role === 'instructor' 
-                          ? 'rgba(99, 102, 241, 0.12)' 
-                          : (msg.role === 'system' ? 'rgba(245, 158, 11, 0.12)' : 'var(--bg-primary)'),
-                        borderLeft: msg.role === 'instructor' ? '3px solid #6366f1' : (msg.role === 'system' ? '3px solid #f59e0b' : 'none')
-                      }}
-                    >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <span style={{ fontWeight: 700, fontSize: '13px', color: 'var(--text-primary)' }}>
-                            {typeof msg.sender === 'object' ? (msg.sender?.name || 'User') : String(msg.sender || msg.user?.name || 'User')}
-                          </span>
-                          {(msg.role === 'instructor' || msg.user?.role === 'instructor') && (
-                            <span style={{ background: '#6366f1', color: '#fff', fontSize: '10px', padding: '1px 6px', borderRadius: '4px', fontWeight: 700 }}>
-                              HOST
-                            </span>
-                          )}
-                        </div>
-                        <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
-                          {typeof msg.timeStr === 'string' ? msg.timeStr : ''}
-                        </span>
-                      </div>
-                      <p style={{ margin: 0, fontSize: '13px', color: 'var(--text-secondary)', lineHeight: 1.4 }}>
-                        {typeof msg.text === 'object' ? (msg.text?.text || msg.text?.message || JSON.stringify(msg.text)) : String(msg.text || '')}
-                      </p>
-                    </div>
-                  ))
-                )}
-                <div ref={chatEndRef} />
-              </div>
-
-              {/* Chat Send Input */}
-              <form onSubmit={sendChatMessage} style={{
-                padding: '12px',
-                borderTop: '1px solid var(--border-color)',
-                background: 'var(--bg-primary)',
-                display: 'flex',
-                gap: '8px'
-              }}>
-                <input
-                  type="text"
-                  value={chatInput}
-                  onChange={(e) => setChatInput(e.target.value)}
-                  placeholder={t('liveClass.chatInputPlaceholder', 'Send broadcast announcement or reply...')}
-                  style={{
-                    flex: 1,
-                    padding: '10px 14px',
-                    borderRadius: '8px',
-                    background: 'var(--bg-secondary)',
-                    border: '1px solid var(--border-color)',
-                    color: 'var(--text-primary)',
-                    fontSize: '13px',
-                    outline: 'none'
-                  }}
-                />
-                <button
-                  type="submit"
-                  style={{
-                    padding: '10px 18px',
-                    borderRadius: '8px',
-                    background: '#6366f1',
-                    color: '#fff',
-                    border: 'none',
-                    fontWeight: 600,
-                    cursor: 'pointer',
-                    fontSize: '13px'
-                  }}
-                >
-                  Send
-                </button>
-              </form>
-            </div>
+            <LiveChatTabPanel
+              chatMessages={chatMessages}
+              chatInput={chatInput}
+              setChatInput={setChatInput}
+              sendChatMessage={sendChatMessage}
+              chatEndRef={chatEndRef}
+              t={t}
+            />
           )}
 
-          {/* Tab 2: Hand Raises Queue */}
           {activeTab === 'hands' && (
-            <div style={{ flex: 1, padding: '16px', overflowY: 'auto' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-                <h3 style={{ margin: 0, fontSize: '15px', fontWeight: 700 }}>
-                  ✋ {t('liveClass.handRaiseQueue', 'Student Doubt Queue')}
-                </h3>
-                <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-                  {handRaises.length} {t('liveClass.waiting', 'waiting')}
-                </span>
-              </div>
-
-              {handRaises.length === 0 ? (
-                <div style={{
-                  padding: '40px 20px',
-                  textAlign: 'center',
-                  color: 'var(--text-secondary)',
-                  fontSize: '13px'
-                }}>
-                  <div style={{ fontSize: '32px', marginBottom: '8px' }}>✋</div>
-                  <p style={{ margin: 0 }}>{t('liveClass.noHands', 'No raised hands at the moment.')}</p>
-                  <p style={{ margin: '6px 0 0', fontSize: '12px' }}>
-                    {t('liveClass.noHandsSub', 'When students click "Raise Hand" to ask a question, they will appear here.')}
-                  </p>
-                </div>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                  {handRaises.map((student) => (
-                    <div
-                      key={student.id}
-                      style={{
-                        padding: '12px 14px',
-                        background: 'var(--bg-primary)',
-                        borderRadius: '10px',
-                        border: '1px solid var(--border-color)',
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        gap: '12px'
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                        <span style={{ fontSize: '20px' }}>{student.avatar || '🧑‍🎓'}</span>
-                        <div>
-                          <div style={{ fontWeight: 700, fontSize: '13px', color: 'var(--text-primary)' }}>
-                            {student.studentName}
-                          </div>
-                          <div style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
-                            Raised at {student.time}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div style={{ display: 'flex', gap: '6px' }}>
-                        <button
-                          onClick={() => allowStudentToSpeak(student)}
-                          style={{
-                            padding: '6px 10px',
-                            borderRadius: '6px',
-                            background: '#10b981',
-                            color: '#fff',
-                            border: 'none',
-                            fontSize: '12px',
-                            fontWeight: 600,
-                            cursor: 'pointer'
-                          }}
-                        >
-                          🎤 {t('liveClass.allowSpeak', 'Invite')}
-                        </button>
-
-                        <button
-                          onClick={() => lowerHand(student.studentId)}
-                          style={{
-                            padding: '6px 10px',
-                            borderRadius: '6px',
-                            background: 'var(--bg-secondary)',
-                            color: 'var(--text-secondary)',
-                            border: '1px solid var(--border-color)',
-                            fontSize: '12px',
-                            fontWeight: 600,
-                            cursor: 'pointer'
-                          }}
-                        >
-                          {t('liveClass.dismiss', 'Dismiss')}
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
+            <HandRaisesTabPanel
+              handRaises={handRaises}
+              allowStudentToSpeak={allowStudentToSpeak}
+              lowerHand={lowerHand}
+              t={t}
+            />
           )}
 
-          {/* Tab 3: Interactive Polls */}
           {activeTab === 'polls' && (
-            <div style={{ flex: 1, padding: '16px', overflowY: 'auto' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-                <h3 style={{ margin: 0, fontSize: '15px', fontWeight: 700 }}>
-                  📊 {t('liveClass.pollsHeading', 'Interactive Live Polls')}
-                </h3>
-                <button
-                  onClick={() => setShowPollModal(true)}
-                  style={{
-                    padding: '6px 12px',
-                    borderRadius: '6px',
-                    background: '#6366f1',
-                    color: '#fff',
-                    border: 'none',
-                    fontSize: '12px',
-                    fontWeight: 600,
-                    cursor: 'pointer'
-                  }}
-                >
-                  + {t('liveClass.newPoll', 'New Poll')}
-                </button>
-              </div>
-
-              {!activePoll ? (
-                <div style={{
-                  padding: '40px 20px',
-                  textAlign: 'center',
-                  color: 'var(--text-secondary)',
-                  fontSize: '13px'
-                }}>
-                  <div style={{ fontSize: '32px', marginBottom: '8px' }}>📊</div>
-                  <p style={{ margin: 0 }}>{t('liveClass.noActivePoll', 'No active poll right now.')}</p>
-                  <p style={{ margin: '6px 0 0', fontSize: '12px' }}>
-                    {t('liveClass.launchToEngage', 'Launch a quick multi-choice question to assess learner comprehension.')}
-                  </p>
-                </div>
-              ) : (
-                <div style={{
-                  padding: '16px',
-                  background: 'var(--bg-primary)',
-                  borderRadius: '12px',
-                  border: '1px solid var(--border-color)'
-                }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '12px' }}>
-                    <span style={{
-                      background: activePoll.status === 'active' ? '#10b981' : '#64748b',
-                      color: '#fff',
-                      fontSize: '11px',
-                      padding: '2px 8px',
-                      borderRadius: '6px',
-                      fontWeight: 700
-                    }}>
-                      {activePoll.status === 'active' ? 'LIVE POLL' : 'CLOSED'}
-                    </span>
-
-                    <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-                      {activePoll.totalVotes || 0} {t('liveClass.votesCast', 'votes')}
-                    </span>
-                  </div>
-
-                  <h4 style={{ margin: '0 0 14px', fontSize: '14px', fontWeight: 700, color: 'var(--text-primary)' }}>
-                    {activePoll.question}
-                  </h4>
-
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                    {activePoll.options?.map((opt) => {
-                      const total = activePoll.totalVotes || 1;
-                      const pct = Math.round(((opt.votes || 0) / total) * 100);
-                      return (
-                        <div key={opt.id}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', marginBottom: '4px' }}>
-                            <span style={{ color: 'var(--text-primary)', fontWeight: 600 }}>{opt.text}</span>
-                            <span style={{ color: 'var(--text-secondary)' }}>{opt.votes || 0} ({pct}%)</span>
-                          </div>
-                          <div style={{
-                            height: '8px',
-                            background: 'var(--bg-secondary)',
-                            borderRadius: '4px',
-                            overflow: 'hidden'
-                          }}>
-                            <div style={{
-                              height: '100%',
-                              width: `${pct}%`,
-                              background: '#6366f1',
-                              borderRadius: '4px',
-                              transition: 'width 0.4s ease'
-                            }} />
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {activePoll.status === 'active' && (
-                    <button
-                      onClick={closeActivePoll}
-                      style={{
-                        marginTop: '16px',
-                        width: '100%',
-                        padding: '8px',
-                        borderRadius: '6px',
-                        background: 'none',
-                        border: '1px solid var(--border-color)',
-                        color: 'var(--text-secondary)',
-                        fontSize: '12px',
-                        fontWeight: 600,
-                        cursor: 'pointer'
-                      }}
-                    >
-                      {t('liveClass.closePoll', 'End Poll & Show Final Result')}
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
+            <LivePollsTabPanel
+              activePoll={activePoll}
+              onOpenPollModal={() => setShowPollModal(true)}
+              closeActivePoll={closeActivePoll}
+              t={t}
+            />
           )}
         </div>
       </div>
@@ -1598,383 +2094,37 @@ const LiveWebcasts = ({ theme }) => {
           gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))',
           gap: '16px'
         }}>
-          {classes.map((cls) => {
-            const isCurrent = selectedClass?.id === cls.id;
-            return (
-              <div
-                key={cls.id}
-                onClick={() => loadClassDetails(cls.id)}
-                style={{
-                  background: isCurrent ? 'rgba(99, 102, 241, 0.08)' : 'var(--bg-primary)',
-                  borderRadius: '12px',
-                  border: isCurrent ? '2px solid #6366f1' : '1px solid var(--border-color)',
-                  padding: '16px',
-                  cursor: 'pointer',
-                  transition: 'transform 0.15s, border-color 0.15s',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '10px'
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{
-                    background: cls.status === 'live' ? '#ef4444' : (cls.status === 'upcoming' ? '#3b82f6' : '#64748b'),
-                    color: '#fff',
-                    padding: '2px 8px',
-                    borderRadius: '6px',
-                    fontSize: '11px',
-                    fontWeight: 700,
-                    textTransform: 'uppercase'
-                  }}>
-                    {cls.status}
-                  </span>
-                  <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-                    👥 {isValidAttendeeCount(cls.attendeesCount) ? cls.attendeesCount : '—'}
-                  </span>
-                </div>
-
-                <h4 style={{ margin: 0, fontSize: '15px', fontWeight: 700, color: 'var(--text-primary)' }}>
-                  {cls.title}
-                </h4>
-
-                <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.4 }}>
-                  {cls.instructor} • {cls.category}
-                </p>
-
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 'auto', paddingTop: '8px' }}>
-                  <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-                    ⏱️ {cls.durationMinutes || 60} min
-                  </span>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      loadClassDetails(cls.id);
-                    }}
-                    style={{
-                      padding: '6px 12px',
-                      borderRadius: '6px',
-                      background: isCurrent ? '#6366f1' : 'var(--bg-secondary)',
-                      color: isCurrent ? '#fff' : 'var(--text-primary)',
-                      border: '1px solid var(--border-color)',
-                      fontSize: '12px',
-                      fontWeight: 600,
-                      cursor: 'pointer'
-                    }}
-                  >
-                    {isCurrent ? t('liveClass.activeInStudio', 'Active In Studio') : t('liveClass.openStudio', 'Open Studio')}
-                  </button>
-                </div>
-              </div>
-            );
-          })}
+          {classes.map((cls) => (
+            <WebcastSessionCard
+              key={cls.id}
+              cls={cls}
+              isCurrent={selectedClass?.id === cls.id}
+              onSelect={(id) => { void loadClassDetails(id); }}
+              t={t}
+            />
+          ))}
         </div>
       </div>
 
-      {/* Modal: Launch Poll */}
-      {showPollModal && (
-        <div className="admin-modal-overlay">
-          <div className="admin-modal-card animate-fade-in">
-            <h3 className="admin-modal-title">
-              📊 {t('liveClass.createPollTitle', 'Launch Live Poll to Learners')}
-            </h3>
+      <LaunchPollModal
+        show={showPollModal}
+        pollQuestion={pollQuestion}
+        setPollQuestion={setPollQuestion}
+        pollOptions={pollOptions}
+        setPollOptions={setPollOptions}
+        onSubmit={launchPoll}
+        onClose={() => setShowPollModal(false)}
+        t={t}
+      />
 
-            <form onSubmit={launchPoll}>
-              <div style={{ marginBottom: '14px' }}>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '6px' }}>
-                  {t('liveClass.pollQuestionLabel', 'Poll Question')}
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder={t('liveClass.pollQuestionPlaceholder', 'e.g. Which architectural pattern do you prefer?')}
-                  value={pollQuestion}
-                  onChange={(e) => setPollQuestion(e.target.value)}
-                  style={{
-                    width: '100%',
-                    padding: '10px 12px',
-                    borderRadius: '8px',
-                    background: 'var(--bg-primary)',
-                    border: '1px solid var(--border-color)',
-                    color: 'var(--text-primary)',
-                    boxSizing: 'border-box'
-                  }}
-                />
-              </div>
-
-              <div style={{ marginBottom: '16px' }}>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '6px' }}>
-                  {t('liveClass.pollOptionsLabel', 'Options')}
-                </label>
-                {pollOptions.map((opt, i) => (
-                  <div key={i} style={{ display: 'flex', gap: '8px', marginBottom: '8px' }}>
-                    <input
-                      type="text"
-                      required
-                      placeholder={`Option ${i + 1}`}
-                      value={opt}
-                      onChange={(e) => {
-                        const newOpts = [...pollOptions];
-                        newOpts[i] = e.target.value;
-                        setPollOptions(newOpts);
-                      }}
-                      style={{
-                        flex: 1,
-                        padding: '8px 12px',
-                        borderRadius: '6px',
-                        background: 'var(--bg-primary)',
-                        border: '1px solid var(--border-color)',
-                        color: 'var(--text-primary)'
-                      }}
-                    />
-                    {pollOptions.length > 2 && (
-                      <button
-                        type="button"
-                        onClick={() => setPollOptions(pollOptions.filter((_, idx) => idx !== i))}
-                        style={{
-                          background: 'none',
-                          border: 'none',
-                          color: '#ef4444',
-                          cursor: 'pointer',
-                          fontSize: '16px'
-                        }}
-                      >
-                        ✕
-                      </button>
-                    )}
-                  </div>
-                ))}
-
-                {pollOptions.length < 4 && (
-                  <button
-                    type="button"
-                    onClick={() => setPollOptions([...pollOptions, ''])}
-                    style={{
-                      background: 'none',
-                      border: 'none',
-                      color: '#6366f1',
-                      fontSize: '13px',
-                      fontWeight: 600,
-                      cursor: 'pointer',
-                      padding: 0
-                    }}
-                  >
-                    + {t('liveClass.addOption', 'Add another option')}
-                  </button>
-                )}
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
-                <button
-                  type="button"
-                  onClick={() => setShowPollModal(false)}
-                  style={{
-                    padding: '8px 16px',
-                    borderRadius: '8px',
-                    background: 'var(--bg-primary)',
-                    color: 'var(--text-primary)',
-                    border: '1px solid var(--border-color)',
-                    cursor: 'pointer'
-                  }}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  style={{
-                    padding: '8px 18px',
-                    borderRadius: '8px',
-                    background: '#6366f1',
-                    color: '#fff',
-                    border: 'none',
-                    fontWeight: 600,
-                    cursor: 'pointer'
-                  }}
-                >
-                  {t('liveClass.broadcastPollBtn', 'Broadcast to Classroom')}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* Modal: Schedule Webcast */}
-      {showScheduleModal && (
-        <div className="admin-modal-overlay">
-          <div className="admin-modal-card animate-fade-in" style={{ maxWidth: '520px' }}>
-            <h3 className="admin-modal-title">
-              📅 {t('liveClass.scheduleWebcastTitle', 'Schedule New Virtual Webcast')}
-            </h3>
-
-            <form onSubmit={handleScheduleSubmit}>
-              <div style={{ marginBottom: '12px' }}>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '6px' }}>
-                  {t('liveClass.webcastTitleLabel', 'Webcast Title')}
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="e.g. Next.js 14 Server Actions & Real-Time Sync"
-                  value={scheduleForm.title}
-                  onChange={(e) => setScheduleForm({ ...scheduleForm, title: e.target.value })}
-                  style={{
-                    width: '100%',
-                    padding: '8px 12px',
-                    borderRadius: '6px',
-                    background: 'var(--bg-primary)',
-                    border: '1px solid var(--border-color)',
-                    color: 'var(--text-primary)',
-                    boxSizing: 'border-box'
-                  }}
-                />
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '12px' }}>
-                <div>
-                  <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '6px' }}>
-                    {t('liveClass.instructorLabel', 'Instructor')}
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={scheduleForm.instructor}
-                    onChange={(e) => setScheduleForm({ ...scheduleForm, instructor: e.target.value })}
-                    style={{
-                      width: '100%',
-                      padding: '8px 12px',
-                      borderRadius: '6px',
-                      background: 'var(--bg-primary)',
-                      border: '1px solid var(--border-color)',
-                      color: 'var(--text-primary)',
-                      boxSizing: 'border-box'
-                    }}
-                  />
-                </div>
-
-                <div>
-                  <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '6px' }}>
-                    {t('liveClass.categoryLabel', 'Category')}
-                  </label>
-                  <select
-                    value={scheduleForm.category}
-                    onChange={(e) => setScheduleForm({ ...scheduleForm, category: e.target.value })}
-                    style={{
-                      width: '100%',
-                      padding: '8px 12px',
-                      borderRadius: '6px',
-                      background: 'var(--bg-primary)',
-                      border: '1px solid var(--border-color)',
-                      color: 'var(--text-primary)',
-                      boxSizing: 'border-box'
-                    }}
-                  >
-                    <option value="Technology">Technology</option>
-                    <option value="Science">Science</option>
-                    <option value="Design">Design</option>
-                    <option value="Business">Business</option>
-                  </select>
-                </div>
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '12px' }}>
-                <div>
-                  <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '6px' }}>
-                    {t('liveClass.dateTimeLabel', 'Date & Time')}
-                  </label>
-                  <input
-                    type="datetime-local"
-                    value={scheduleForm.scheduledAt}
-                    onChange={(e) => setScheduleForm({ ...scheduleForm, scheduledAt: e.target.value })}
-                    style={{
-                      width: '100%',
-                      padding: '8px 12px',
-                      borderRadius: '6px',
-                      background: 'var(--bg-primary)',
-                      border: '1px solid var(--border-color)',
-                      color: 'var(--text-primary)',
-                      boxSizing: 'border-box'
-                    }}
-                  />
-                </div>
-
-                <div>
-                  <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '6px' }}>
-                    {t('liveClass.durationLabel', 'Duration (mins)')}
-                  </label>
-                  <input
-                    type="number"
-                    min="15"
-                    max="180"
-                    value={scheduleForm.durationMinutes}
-                    onChange={(e) => setScheduleForm({ ...scheduleForm, durationMinutes: e.target.value })}
-                    style={{
-                      width: '100%',
-                      padding: '8px 12px',
-                      borderRadius: '6px',
-                      background: 'var(--bg-primary)',
-                      border: '1px solid var(--border-color)',
-                      color: 'var(--text-primary)',
-                      boxSizing: 'border-box'
-                    }}
-                  />
-                </div>
-              </div>
-
-              <div style={{ marginBottom: '16px' }}>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '6px' }}>
-                  {t('liveClass.descriptionLabel', 'Description')}
-                </label>
-                <textarea
-                  rows="3"
-                  placeholder="Outline topics covered, prerequisites, and learning objectives..."
-                  value={scheduleForm.description}
-                  onChange={(e) => setScheduleForm({ ...scheduleForm, description: e.target.value })}
-                  style={{
-                    width: '100%',
-                    padding: '8px 12px',
-                    borderRadius: '6px',
-                    background: 'var(--bg-primary)',
-                    border: '1px solid var(--border-color)',
-                    color: 'var(--text-primary)',
-                    boxSizing: 'border-box'
-                  }}
-                />
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
-                <button
-                  type="button"
-                  onClick={() => setShowScheduleModal(false)}
-                  style={{
-                    padding: '8px 16px',
-                    borderRadius: '8px',
-                    background: 'var(--bg-primary)',
-                    color: 'var(--text-primary)',
-                    border: '1px solid var(--border-color)',
-                    cursor: 'pointer'
-                  }}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  style={{
-                    padding: '8px 18px',
-                    borderRadius: '8px',
-                    background: '#6366f1',
-                    color: '#fff',
-                    border: 'none',
-                    fontWeight: 600,
-                    cursor: 'pointer'
-                  }}
-                >
-                  {t('liveClass.saveScheduleBtn', 'Save & Publish Webcast')}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+      <ScheduleWebcastModal
+        show={showScheduleModal}
+        scheduleForm={scheduleForm}
+        setScheduleForm={setScheduleForm}
+        onSubmit={handleScheduleSubmit}
+        onClose={() => setShowScheduleModal(false)}
+        t={t}
+      />
     </div>
   );
 };

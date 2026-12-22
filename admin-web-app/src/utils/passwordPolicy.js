@@ -27,7 +27,7 @@ export const PASSWORD_REQUIREMENTS = [
   {
     id: 'number',
     label: 'At least one number (0-9)',
-    test: (pwd) => typeof pwd === 'string' && /[0-9]/.test(pwd)
+    test: (pwd) => typeof pwd === 'string' && /\d/.test(pwd)
   },
   {
     id: 'special',

@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useCallback, useRef } from 'react';
+import React, { createContext, useContext, useState, useCallback, useRef, useMemo } from 'react';
 
 const ToastContext = createContext(null);
 
@@ -53,15 +53,18 @@ export const ToastProvider = ({ children }) => {
     };
   }, [addToast]);
 
-  const value = {
-    toast,
-    addToast,
-    removeToast,
-    success: (msg, dur) => addToast('success', msg, dur),
-    error: (msg, dur) => addToast('error', msg, dur),
-    warn: (msg, dur) => addToast('warning', msg, dur),
-    info: (msg, dur) => addToast('info', msg, dur)
-  };
+  const value = useMemo(
+    () => ({
+      toast,
+      addToast,
+      removeToast,
+      success: (msg, dur) => addToast('success', msg, dur),
+      error: (msg, dur) => addToast('error', msg, dur),
+      warn: (msg, dur) => addToast('warning', msg, dur),
+      info: (msg, dur) => addToast('info', msg, dur)
+    }),
+    [addToast, removeToast]
+  );
 
   const getToastColors = (type) => {
     switch (type) {

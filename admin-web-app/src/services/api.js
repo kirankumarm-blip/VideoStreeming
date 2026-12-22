@@ -414,6 +414,39 @@ export const setCurrentUser = (user) => {
   }
 };
 
+const verifyWebhookLocalSession = () => {
+  const user = getCurrentUser();
+  if (user && !isSessionExpired()) {
+    return { valid: true, user };
+  }
+  clearTokens();
+  return { valid: false };
+};
+
+const processVerifySessionResponse = async (response) => {
+  if (!response.ok) {
+    clearTokens();
+    return { valid: false, message: 'Invalid session' };
+  }
+  const data = await response.json();
+  if (!data?.valid || !data?.user) {
+    clearTokens();
+    return { valid: false, message: 'Invalid session' };
+  }
+  const now = Date.now();
+  let serverExpiresAt = now + SESSION_TTL_MS;
+  if (data.expiresAt !== undefined && data.expiresAt !== null) {
+    serverExpiresAt = parseExpiryTimestamp(data.expiresAt, { now });
+    if (serverExpiresAt === null || now >= serverExpiresAt) {
+      clearTokens();
+      return { valid: false, message: 'Session expired' };
+    }
+  }
+  // Overwrite client user with authoritative server-verified session user & clamped expiry
+  setSessionData(data.user, serverExpiresAt);
+  return { valid: true, user: data.user, expiresAt: serverExpiresAt };
+};
+
 // Verify active session with backend before protected routes render
 export const verifySession = async () => {
   if (isSessionExpired()) {
@@ -430,12 +463,7 @@ export const verifySession = async () => {
   const baseUrl = getBaseUrl();
   // Remote n8n webhooks on darpanx.com do not implement cookie session verification; validate local session expiry
   if (baseUrl.includes('darpanx.com')) {
-    const user = getCurrentUser();
-    if (user && !isSessionExpired()) {
-      return { valid: true, user };
-    }
-    clearTokens();
-    return { valid: false };
+    return verifyWebhookLocalSession();
   }
 
   try {
@@ -449,27 +477,7 @@ export const verifySession = async () => {
       headers,
       credentials: 'include' // Sends httpOnly cookies
     });
-
-    if (response.ok) {
-      const data = await response.json();
-      if (data?.valid && data?.user) {
-        const now = Date.now();
-        let serverExpiresAt = now + SESSION_TTL_MS;
-        if (data.expiresAt !== undefined && data.expiresAt !== null) {
-          serverExpiresAt = parseExpiryTimestamp(data.expiresAt, { now });
-          if (serverExpiresAt === null || now >= serverExpiresAt) {
-            clearTokens();
-            return { valid: false, message: 'Session expired' };
-          }
-        }
-        // Overwrite client user with authoritative server-verified session user & clamped expiry
-        setSessionData(data.user, serverExpiresAt);
-        return { valid: true, user: data.user, expiresAt: serverExpiresAt };
-      }
-    }
-
-    clearTokens();
-    return { valid: false, message: 'Invalid session' };
+    return await processVerifySessionResponse(response);
   } catch (err) {
     logger.error('Session verification network error:', err);
     return {
@@ -957,6 +965,21 @@ async function uploadRequest(endpoint, options = {}) {
   return response.json();
 }
 
+const detectBrowserName = (ua) => {
+  if (/chrome|crios/i.test(ua) && !/edg/i.test(ua)) return 'chrome';
+  if (/safari/i.test(ua) && !/chrome|crios/i.test(ua)) return 'safari';
+  if (/firefox|fxios/i.test(ua)) return 'firefox';
+  if (/edg/i.test(ua)) return 'edge';
+  if (/msie|trident/i.test(ua)) return 'ie';
+  return 'unknown';
+};
+
+const detectDeviceType = (ua) => {
+  if (/mobile|android|iphone|ipad|ipod|blackberry|iemobile|opera mini/i.test(ua)) return 'mobile';
+  if (/tablet|ipad/i.test(ua)) return 'tablet';
+  return 'web';
+};
+
 export const getDeviceDetails = () => {
   if (typeof window === 'undefined' || !window.navigator) {
     return {
@@ -969,32 +992,10 @@ export const getDeviceDetails = () => {
 
   const nav = window.navigator;
   const ua = nav.userAgent || '';
-
-  let browserName = 'unknown';
-  if (/chrome|crios/i.test(ua) && !/edg/i.test(ua)) {
-    browserName = 'chrome';
-  } else if (/safari/i.test(ua) && !/chrome|crios/i.test(ua)) {
-    browserName = 'safari';
-  } else if (/firefox|fxios/i.test(ua)) {
-    browserName = 'firefox';
-  } else if (/edg/i.test(ua)) {
-    browserName = 'edge';
-  } else if (/msie|trident/i.test(ua)) {
-    browserName = 'ie';
-  }
-
-  let deviceModel = nav.platform || 'Unknown';
+  const browserName = detectBrowserName(ua);
   const match = /\(([^()]+)\)/.exec(ua);
-  if (match?.[1]) {
-    deviceModel = match[1];
-  }
-
-  let deviceType = 'web';
-  if (/mobile|android|iphone|ipad|ipod|blackberry|iemobile|opera mini/i.test(ua)) {
-    deviceType = 'mobile';
-  } else if (/tablet|ipad/i.test(ua)) {
-    deviceType = 'tablet';
-  }
+  const deviceModel = match?.[1] || nav.platform || 'Unknown';
+  const deviceType = detectDeviceType(ua);
 
   const deviceInfoObj = {
     Vendor: nav.vendor || 'Google Inc.',
@@ -1078,7 +1079,7 @@ export const performServerLogout = async ({
         ...(controller ? { signal: controller.signal } : {}),
         body: logoutPayload
       }).then((res) => {
-        if (res && res.ok === false) {
+        if (res?.ok === false) {
           throw new Error(`Logout failed with status ${res.status}`);
         }
         return res;
@@ -1090,7 +1091,7 @@ export const performServerLogout = async ({
       });
     }
 
-    if (serverRequest) {
+    if (serverRequest !== null) {
       await Promise.race([serverRequest, timeoutControl.promise]);
     }
   } catch (error) {
