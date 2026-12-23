@@ -282,7 +282,7 @@ const Certificates = () => {
       link.href = dataUrl;
       document.body.appendChild(link);
       link.click();
-      document.body.removeChild(link);
+      link.remove();
 
       // Also set preview
       setPreviewCert(cert);
@@ -312,8 +312,8 @@ const Certificates = () => {
     const certUrl = window.location.origin;
 
     const date = new Date(cert.issueDate || Date.now());
-    const year = isNaN(date.getFullYear()) ? new Date().getFullYear() : date.getFullYear();
-    const month = isNaN(date.getMonth()) ? new Date().getMonth() + 1 : date.getMonth() + 1;
+    const year = Number.isNaN(date.getFullYear()) ? new Date().getFullYear() : date.getFullYear();
+    const month = Number.isNaN(date.getMonth()) ? new Date().getMonth() + 1 : date.getMonth() + 1;
 
     const linkedInUrl = `https://www.linkedin.com/profile/add?startTask=CERTIFICATION_NAME&name=${encodeURIComponent(certName)}&organizationName=${encodeURIComponent(orgName)}&issueYear=${year}&issueMonth=${month}&certId=${encodeURIComponent(certId)}&certUrl=${encodeURIComponent(certUrl)}`;
     

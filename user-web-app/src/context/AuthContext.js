@@ -37,6 +37,7 @@ const getInitialUser = () => {
   try {
     return getCurrentUser();
   } catch (e) {
+    logger.warn('Failed to read initial user from storage:', e);
     return null;
   }
 };
@@ -45,6 +46,7 @@ const getInitialTheme = () => {
   try {
     return localStorage.getItem('theme') || 'dark';
   } catch (e) {
+    logger.warn('Failed to read initial theme from storage:', e);
     return 'dark';
   }
 };
@@ -59,6 +61,36 @@ const initialState = {
   isLoading: false,
   plan: normalizePlan(initialUser),
   theme: getInitialTheme()
+};
+
+const PLAN_ID_NAME_MAP = {
+  '1': 'free',
+  '2': 'intermediate',
+  '3': 'premium'
+};
+
+const isServerSessionExpired = (resData) => {
+  if (resData?.valid === false) return true;
+  if (resData?.expiresAt === undefined || resData?.expiresAt === null) return false;
+  const now = Date.now();
+  const serverExpiresAt = parseExpiryTimestamp(resData.expiresAt, { now });
+  return serverExpiresAt === null || now >= serverExpiresAt;
+};
+
+const handleVerifiedSessionPayload = (raw, isMountedCheck, dispatch) => {
+  const resData = (raw && typeof raw === 'object' && 'json' in raw) ? raw.json : raw;
+  if (isServerSessionExpired(resData)) {
+    if (isMountedCheck()) {
+      clearTokens();
+      dispatch({ type: 'LOGOUT' });
+    }
+    return;
+  }
+  const verifiedUser = resData?.user || resData?.data || resData;
+  if (isMountedCheck() && verifiedUser && (verifiedUser.id || verifiedUser.email || verifiedUser.name)) {
+    setCurrentUser(verifiedUser);
+    dispatch({ type: 'UPDATE_USER', payload: verifiedUser });
+  }
 };
 
 function authReducer(state, action) {
@@ -83,7 +115,7 @@ function authReducer(state, action) {
       };
     }
     case 'UPDATE_USER': {
-      const updatedUser = { ...(state.user || {}), ...action.payload };
+      const updatedUser = { ...state.user, ...action.payload };
       return {
         ...state,
         user: updatedUser,
@@ -93,12 +125,13 @@ function authReducer(state, action) {
     }
     case 'UPDATE_PLAN': {
       const { planId, planName } = action.payload;
+      const planExtras = planName ? { plan_name: planName } : {};
       const updatedUser = state.user ? {
         ...state.user,
         user_plan: planId,
         user_plan_id: planId,
         plan_id: planId,
-        ...(planName ? { plan_name: planName } : {})
+        ...planExtras
       } : null;
       return {
         ...state,
@@ -181,30 +214,7 @@ export const AuthProvider = ({ children }) => {
       try {
         const response = await api.auth.me();
         const raw = Array.isArray(response) ? (response[0] || {}) : (response || {});
-        const resData = (raw && typeof raw === 'object' && 'json' in raw) ? raw.json : raw;
-        if (resData?.valid === false) {
-          if (isMounted) {
-            clearTokens();
-            dispatch({ type: 'LOGOUT' });
-          }
-          return;
-        }
-        if (resData?.expiresAt !== undefined && resData?.expiresAt !== null) {
-          const now = Date.now();
-          const serverExpiresAt = parseExpiryTimestamp(resData.expiresAt, { now });
-          if (serverExpiresAt === null || now >= serverExpiresAt) {
-            if (isMounted) {
-              clearTokens();
-              dispatch({ type: 'LOGOUT' });
-            }
-            return;
-          }
-        }
-        const verifiedUser = resData?.user || resData?.data || resData;
-        if (isMounted && verifiedUser && (verifiedUser.id || verifiedUser.email || verifiedUser.name)) {
-          setCurrentUser(verifiedUser);
-          dispatch({ type: 'UPDATE_USER', payload: verifiedUser });
-        }
+        handleVerifiedSessionPayload(raw, () => isMounted, dispatch);
       } catch (err) {
         logger.warn('Learner session verification network error:', err);
         if (isMounted && err && (err.status === 401 || err.status === 403 || err.statusCode === 401 || err.statusCode === 403)) {
@@ -214,7 +224,7 @@ export const AuthProvider = ({ children }) => {
       }
     };
 
-    verifySessionWithServer();
+    void verifySessionWithServer();
     return () => {
       isMounted = false;
     };
@@ -247,7 +257,7 @@ export const AuthProvider = ({ children }) => {
   const logout = useCallback(async (logoutType = 1) => {
     let result = { success: true };
     try {
-      if (api && api.auth && typeof api.auth.logout === 'function') {
+      if (typeof api?.auth?.logout === 'function') {
         result = (await api.auth.logout(logoutType)) || { success: true };
       }
     } catch (e) {
@@ -282,9 +292,7 @@ export const AuthProvider = ({ children }) => {
       planName = String(planOrId.plan_name || planOrId.name || '').toLowerCase();
     } else if (typeof planOrId === 'string' || typeof planOrId === 'number') {
       planId = String(planOrId);
-      if (planId === '2') planName = 'intermediate';
-      else if (planId === '3') planName = 'premium';
-      else if (planId === '1') planName = 'free';
+      planName = PLAN_ID_NAME_MAP[planId] ?? planName;
     }
 
     const existing = state.user || getCurrentUser() || {};

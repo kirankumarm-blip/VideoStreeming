@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import logger from '../utils/logger';
 
 const ThemeCustomizerContext = createContext();
@@ -65,6 +65,32 @@ export const FONT_SIZES = [
   { id: 'large', label: 'Large', basePx: '16px', scale: 1.1 },
   { id: 'larger', label: 'Larger', basePx: '17.5px', scale: 1.2 }
 ];
+
+const LIGHT_MODE_CSS = `
+        :root, html, body, body.light-theme {
+          --bg-primary: #f8fafc !important;
+          --bg-secondary: #ffffff !important;
+          --bg-tertiary: #f1f5f9 !important;
+          --text-primary: #0f172a !important;
+          --text-secondary: #475569 !important;
+          --glass-bg: rgba(255, 255, 255, 0.95) !important;
+          --border-color: rgba(0, 0, 0, 0.08) !important;
+          --card-gradient: linear-gradient(135deg, rgba(0,0,0,0.01) 0%, rgba(0,0,0,0.03) 100%) !important;
+        }
+`;
+
+const DARK_MODE_CSS = `
+        :root, html, body, body.dark-theme {
+          --bg-primary: #0a0a0c !important;
+          --bg-secondary: #121217 !important;
+          --bg-tertiary: #1b1b22 !important;
+          --text-primary: #ffffff !important;
+          --text-secondary: #a0a0ab !important;
+          --glass-bg: rgba(18, 18, 23, 0.7) !important;
+          --border-color: rgba(255, 255, 255, 0.08) !important;
+          --card-gradient: linear-gradient(135deg, rgba(255,255,255,0.03) 0%, rgba(255,255,255,0.01) 100%) !important;
+        }
+`;
 
 export const ThemeCustomizerProvider = ({ children, externalTheme, setExternalTheme }) => {
   const [settings, setSettings] = useState(() => {
@@ -155,30 +181,10 @@ export const ThemeCustomizerProvider = ({ children, externalTheme, setExternalTh
       document.head.appendChild(styleTag);
     }
 
+    const modeCssVars = settings.mode === 'light' ? LIGHT_MODE_CSS : DARK_MODE_CSS;
+
     styleTag.textContent = `
-      ${settings.mode === 'light' ? `
-        :root, html, body, body.light-theme {
-          --bg-primary: #f8fafc !important;
-          --bg-secondary: #ffffff !important;
-          --bg-tertiary: #f1f5f9 !important;
-          --text-primary: #0f172a !important;
-          --text-secondary: #475569 !important;
-          --glass-bg: rgba(255, 255, 255, 0.95) !important;
-          --border-color: rgba(0, 0, 0, 0.08) !important;
-          --card-gradient: linear-gradient(135deg, rgba(0,0,0,0.01) 0%, rgba(0,0,0,0.03) 100%) !important;
-        }
-      ` : `
-        :root, html, body, body.dark-theme {
-          --bg-primary: #0a0a0c !important;
-          --bg-secondary: #121217 !important;
-          --bg-tertiary: #1b1b22 !important;
-          --text-primary: #ffffff !important;
-          --text-secondary: #a0a0ab !important;
-          --glass-bg: rgba(18, 18, 23, 0.7) !important;
-          --border-color: rgba(255, 255, 255, 0.08) !important;
-          --card-gradient: linear-gradient(135deg, rgba(255,255,255,0.03) 0%, rgba(255,255,255,0.01) 100%) !important;
-        }
-      `}
+      ${modeCssVars}
 
       :root, html, body, body.light-theme, body.dark-theme {
         --accent-primary: ${primaryColor} !important;
@@ -251,15 +257,12 @@ export const ThemeCustomizerProvider = ({ children, externalTheme, setExternalTh
 
   }, [settings, setExternalTheme]);
 
-  const updateSetting = (key, value) => {
-    setSettings(prev => {
-      const next = { ...prev, [key]: value };
-      return next;
-    });
-  };
+  const updateSetting = useCallback((key, value) => {
+    setSettings((prev) => ({ ...prev, [key]: value }));
+  }, []);
 
-  const updatePaletteColor = (paletteKey, color) => {
-    setSettings(prev => ({
+  const updatePaletteColor = useCallback((paletteKey, color) => {
+    setSettings((prev) => ({
       ...prev,
       palette: {
         ...prev.palette,
@@ -268,16 +271,21 @@ export const ThemeCustomizerProvider = ({ children, externalTheme, setExternalTh
       // If primary updated, sync colorTheme as well
       ...(paletteKey === 'primary' ? { colorTheme: color } : {})
     }));
-  };
+  }, []);
 
-  const resetToDefault = () => {
+  const resetToDefault = useCallback(() => {
     setSettings(DEFAULT_THEME_SETTINGS);
-  };
+  }, []);
 
-  return (
-    <ThemeCustomizerContext.Provider value={{
+  const setTheme = useCallback(
+    (newMode) => updateSetting('mode', newMode),
+    [updateSetting]
+  );
+
+  const contextValue = useMemo(
+    () => ({
       theme: settings.mode,
-      setTheme: (newMode) => updateSetting('mode', newMode),
+      setTheme,
       settings,
       updateSetting,
       updatePaletteColor,
@@ -286,7 +294,12 @@ export const ThemeCustomizerProvider = ({ children, externalTheme, setExternalTh
       setIsPopoverOpen,
       isFullDrawerOpen,
       setIsFullDrawerOpen
-    }}>
+    }),
+    [settings, setTheme, updateSetting, updatePaletteColor, resetToDefault, isPopoverOpen, isFullDrawerOpen]
+  );
+
+  return (
+    <ThemeCustomizerContext.Provider value={contextValue}>
       {children}
     </ThemeCustomizerContext.Provider>
   );

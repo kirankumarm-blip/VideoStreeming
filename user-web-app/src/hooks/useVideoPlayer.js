@@ -9,7 +9,7 @@ export const SUPPORTED_SUBTITLE_LANGUAGES = [
 ];
 
 export function formatTime(timeInSeconds) {
-  if (isNaN(timeInSeconds) || timeInSeconds < 0) return '0:00';
+  if (typeof timeInSeconds !== 'number' || Number.isNaN(timeInSeconds) || timeInSeconds < 0) return '0:00';
   const mins = Math.floor(timeInSeconds / 60);
   const secs = Math.floor(timeInSeconds % 60);
   return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
@@ -100,7 +100,7 @@ export const useVideoPlayer = ({
   }, [duration, isPlaying, transcriptCues, isResumingRef, currentTimeRef]);
 
   const handleVolumeChange = useCallback((newVolume) => {
-    const val = parseFloat(newVolume);
+    const val = Number.parseFloat(newVolume);
     setVolume(val);
     if (videoRef.current) {
       videoRef.current.volume = val;
@@ -152,8 +152,8 @@ export const useVideoPlayer = ({
         if (target.requestFullscreen) target.requestFullscreen();
         else if (target.webkitRequestFullscreen) target.webkitRequestFullscreen();
         else if (target.msRequestFullscreen) target.msRequestFullscreen();
-      } else {
-        if (document.exitFullscreen) document.exitFullscreen();
+      } else if (document.exitFullscreen) {
+        void document.exitFullscreen();
       }
     }
   }, []);

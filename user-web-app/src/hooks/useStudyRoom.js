@@ -3,6 +3,101 @@ import { getApiBaseUrl, isApiBaseUrlConfigured, getApiConfigurationError } from 
 import { generateCorrelationId, handleFormApiError } from '../utils/formErrorHandler';
 import logger from '../utils/logger';
 
+const syncRemotePlayState = (videoEl, targetTime, shouldPlay, isRemoteSyncRef) => {
+  if (!videoEl) return;
+  if (Math.abs(videoEl.currentTime - targetTime) > 1.5) {
+    isRemoteSyncRef.current = true;
+    videoEl.currentTime = targetTime;
+    setTimeout(() => { isRemoteSyncRef.current = false; }, 400);
+  }
+  if (shouldPlay) {
+    videoEl.play().catch((e) => logger.debug('Autoplay sync notice:', e));
+  } else {
+    videoEl.pause();
+  }
+};
+
+const syncPlaybackTimestamp = (videoEl, targetTime, isPlayingNow) => {
+  if (!videoEl) return;
+  if (Math.abs(videoEl.currentTime - targetTime) > 1.5) {
+    videoEl.currentTime = targetTime;
+  }
+  if (isPlayingNow) {
+    videoEl.play().catch((e) => logger.debug(e));
+  } else {
+    videoEl.pause();
+  }
+};
+
+const handleRoomStateMessage = (data, ctx) => {
+  ctx.setActiveStudyRoom(data.room);
+  ctx.setStudyRoomMessages(data.room.chatMessages || []);
+  ctx.setStudyRoomMembers(data.room.activeMembers || []);
+  ctx.setShowStudyRoomDrawer(true);
+  if (data.room.currentTime !== undefined) {
+    syncRemotePlayState(ctx.videoRef?.current, data.room.currentTime, data.room.isPlaying, ctx.isRemoteSyncRef);
+  }
+};
+
+const handleSeekSyncMessage = (data, ctx) => {
+  ctx.isRemoteSyncRef.current = true;
+  if (ctx.videoRef?.current) {
+    ctx.videoRef.current.currentTime = data.currentTime;
+  }
+  const min = Math.floor(data.currentTime / 60);
+  const sec = Math.floor(data.currentTime % 60);
+  const formatted = `${min}:${sec < 10 ? '0' : ''}${sec}`;
+  ctx.triggerStudyBanner(`⏩ ${data.senderName || 'Peer'} seeked to ${formatted}`);
+  setTimeout(() => { ctx.isRemoteSyncRef.current = false; }, 400);
+};
+
+const dispatchStudyRoomMessage = (data, ctx) => {
+  switch (data.type) {
+    case 'ROOM_STATE':
+      handleRoomStateMessage(data, ctx);
+      break;
+    case 'SYNC_PLAY':
+      ctx.isRemoteSyncRef.current = true;
+      syncPlaybackTimestamp(ctx.videoRef?.current, data.currentTime, true);
+      ctx.triggerStudyBanner(`▶️ ${data.senderName || 'Peer'} resumed playback`);
+      setTimeout(() => { ctx.isRemoteSyncRef.current = false; }, 400);
+      break;
+    case 'SYNC_PAUSE':
+      ctx.isRemoteSyncRef.current = true;
+      syncPlaybackTimestamp(ctx.videoRef?.current, data.currentTime, false);
+      ctx.triggerStudyBanner(`⏸️ ${data.senderName || 'Peer'} paused the video`);
+      setTimeout(() => { ctx.isRemoteSyncRef.current = false; }, 400);
+      break;
+    case 'SYNC_SEEK':
+      handleSeekSyncMessage(data, ctx);
+      break;
+    case 'CHAT_MESSAGE':
+      ctx.setStudyRoomMessages((prev) => [...prev, data.message]);
+      break;
+    case 'MEMBER_JOINED':
+      ctx.setStudyRoomMembers(data.activeMembers || []);
+      ctx.triggerStudyBanner(`👋 ${data.user?.username || 'A learner'} joined study party`);
+      break;
+    case 'MEMBER_LEFT':
+      ctx.setStudyRoomMembers(data.activeMembers || []);
+      break;
+    case 'ERROR':
+      ctx.triggerStudyBanner(`⚠️ ${data.message || 'Room error'}`);
+      break;
+    default:
+      break;
+  }
+};
+
+const buildWatchPartyPayload = ({ video, activeCourse, videoId, currentUser, userEmail }) => ({
+  title: `${video?.title || 'Lesson'} Watch Party`,
+  courseId: video?.course_id || activeCourse?.id || 1,
+  courseTitle: activeCourse?.title || video?.course_name || 'Active Course',
+  videoId: videoId || video?.id || 1,
+  hostName: currentUser?.username || currentUser?.name || (userEmail?.split('@')[0]) || 'Learner',
+  userEmail
+});
+
 export const useStudyRoom = ({
   video,
   activeCourse,
@@ -62,66 +157,17 @@ export const useStudyRoom = ({
     socket.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data);
-        if (data.type === 'ROOM_STATE') {
-          setActiveStudyRoom(data.room);
-          setStudyRoomMessages(data.room.chatMessages || []);
-          setStudyRoomMembers(data.room.activeMembers || []);
-          setShowStudyRoomDrawer(true);
-          
-          if (videoRef?.current && data.room.currentTime !== undefined) {
-            if (Math.abs(videoRef.current.currentTime - data.room.currentTime) > 1.5) {
-              isRemoteSyncRef.current = true;
-              videoRef.current.currentTime = data.room.currentTime;
-              setTimeout(() => { isRemoteSyncRef.current = false; }, 400);
-            }
-            if (data.room.isPlaying) {
-              videoRef.current.play().catch(e => logger.debug('Autoplay sync notice:', e));
-            } else {
-              videoRef.current.pause();
-            }
-          }
-        } else if (data.type === 'SYNC_PLAY') {
-          isRemoteSyncRef.current = true;
-          if (videoRef?.current) {
-            if (Math.abs(videoRef.current.currentTime - data.currentTime) > 1.5) {
-              videoRef.current.currentTime = data.currentTime;
-            }
-            videoRef.current.play().catch(e => logger.debug(e));
-          }
-          triggerStudyBanner(`▶️ ${data.senderName || 'Peer'} resumed playback`);
-          setTimeout(() => { isRemoteSyncRef.current = false; }, 400);
-        } else if (data.type === 'SYNC_PAUSE') {
-          isRemoteSyncRef.current = true;
-          if (videoRef?.current) {
-            if (Math.abs(videoRef.current.currentTime - data.currentTime) > 1.5) {
-              videoRef.current.currentTime = data.currentTime;
-            }
-            videoRef.current.pause();
-          }
-          triggerStudyBanner(`⏸️ ${data.senderName || 'Peer'} paused the video`);
-          setTimeout(() => { isRemoteSyncRef.current = false; }, 400);
-        } else if (data.type === 'SYNC_SEEK') {
-          isRemoteSyncRef.current = true;
-          if (videoRef?.current) {
-            videoRef.current.currentTime = data.currentTime;
-          }
-          const min = Math.floor(data.currentTime / 60);
-          const sec = Math.floor(data.currentTime % 60);
-          const formatted = `${min}:${sec < 10 ? '0' : ''}${sec}`;
-          triggerStudyBanner(`⏩ ${data.senderName || 'Peer'} seeked to ${formatted}`);
-          setTimeout(() => { isRemoteSyncRef.current = false; }, 400);
-        } else if (data.type === 'CHAT_MESSAGE') {
-          setStudyRoomMessages(prev => [...prev, data.message]);
-        } else if (data.type === 'MEMBER_JOINED') {
-          setStudyRoomMembers(data.activeMembers || []);
-          triggerStudyBanner(`👋 ${data.user?.username || 'A learner'} joined study party`);
-        } else if (data.type === 'MEMBER_LEFT') {
-          setStudyRoomMembers(data.activeMembers || []);
-        } else if (data.type === 'ERROR') {
-          triggerStudyBanner(`⚠️ ${data.message || 'Room error'}`);
-        }
+        dispatchStudyRoomMessage(data, {
+          setActiveStudyRoom,
+          setStudyRoomMessages,
+          setStudyRoomMembers,
+          setShowStudyRoomDrawer,
+          videoRef,
+          isRemoteSyncRef,
+          triggerStudyBanner
+        });
       } catch (err) {
-        console.error('Error handling Study Room WS message:', err);
+        logger.error('Error handling Study Room WS message:', err);
       }
     };
 
@@ -134,7 +180,7 @@ export const useStudyRoom = ({
     };
 
     return () => {
-      if (socket && socket.readyState === WebSocket.OPEN) {
+      if (socket?.readyState === WebSocket.OPEN) {
         socket.close();
       }
       studyWsRef.current = null;
@@ -143,7 +189,7 @@ export const useStudyRoom = ({
 
   const handleSendStudyMessage = useCallback((customText = null) => {
     const textToSend = (typeof customText === 'string' ? customText : studyInputMessage).trim();
-    if (!textToSend || !studyWsRef.current || studyWsRef.current.readyState !== WebSocket.OPEN) return;
+    if (!textToSend || studyWsRef.current?.readyState !== WebSocket.OPEN) return;
     studyWsRef.current.send(JSON.stringify({
       type: 'CHAT_MESSAGE',
       text: textToSend
@@ -188,14 +234,7 @@ export const useStudyRoom = ({
           'X-Correlation-ID': clientCorrelationId,
           'X-Request-ID': clientCorrelationId
         },
-        body: JSON.stringify({
-          title: `${video?.title || 'Lesson'} Watch Party`,
-          courseId: video?.course_id || activeCourse?.id || 1,
-          courseTitle: activeCourse?.title || video?.course_name || 'Active Course',
-          videoId: videoId || video?.id || 1,
-          hostName: currentUser?.username || currentUser?.name || (userEmail?.split('@')[0]) || 'Learner',
-          userEmail: userEmail
-        })
+        body: JSON.stringify(buildWatchPartyPayload({ video, activeCourse, videoId, currentUser, userEmail }))
       });
 
       if (res.ok) {
@@ -244,7 +283,7 @@ export const useStudyRoom = ({
   const handleCopyStudyInvite = useCallback(() => {
     const targetRoomId = activeStudyRoom?.roomId || roomQueryParam;
     const inviteUrl = `${window.location.origin}/watch/${videoId}?room=${targetRoomId}`;
-    navigator.clipboard.writeText(inviteUrl);
+    void navigator.clipboard.writeText(inviteUrl).catch((err) => logger.debug('Clipboard write failed:', err));
     setStudyInviteCopied(true);
     triggerStudyBanner('📋 Invite link copied to clipboard!');
     setTimeout(() => setStudyInviteCopied(false), 2500);

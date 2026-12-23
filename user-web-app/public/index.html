@@ -42,7 +42,10 @@
             document.documentElement.classList.remove('light-theme');
             document.documentElement.classList.add('dark-theme');
           }
-        } catch(e) {}
+        } catch (e) {
+          console.warn('Unable to read saved theme preference:', e);
+          document.documentElement.classList.add('dark-theme');
+        }
       })();
     </script>
   </head>

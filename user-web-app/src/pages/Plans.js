@@ -29,6 +29,201 @@ const PLAN_STYLES = {
   }
 };
 
+const formatPlanAmount = (amount, zeroAsString = false) => {
+  if (zeroAsString && amount === 0) return '0';
+  return amount % 1 === 0 ? amount : amount.toFixed(2);
+};
+
+const PLAN_TIER_ALIASES = {
+  '1': 'free',
+  free: 'free',
+  '2': 'intermediate',
+  intermediate: 'intermediate',
+  '3': 'premium',
+  premium: 'premium'
+};
+
+const DEFAULT_PLAN_STYLE = {
+  icon: '💎',
+  color: '#3b82f6',
+  accentGradient: 'linear-gradient(135deg, #4f46e5 0%, #6366f1 100%)',
+  border: 'var(--border-color)',
+  highlightBorder: null
+};
+
+const getSortedPlanFeatures = (features) => {
+  if (!Array.isArray(features)) return [];
+  return [...features].sort((a, b) => (Number(a.display_order) || 0) - (Number(b.display_order) || 0));
+};
+
+const buildPlanCardMeta = (plan, billingCycle, isCurrent, t) => {
+  const planKey = (plan.plan_name || '').toLowerCase();
+  const styleConfig = PLAN_STYLES[planKey] || DEFAULT_PLAN_STYLE;
+  const rawAmount = Number.parseFloat(plan.plan_amount || 0);
+  const rawOriginal = Number.parseFloat(plan.original_amount || 0);
+  const discountPct = Number.parseFloat(plan.discount_percentage || 0);
+  const activeTextColor = styleConfig.btnTextColor || '#ffffff';
+
+  return {
+    planKey,
+    styleConfig,
+    isDiscounted: rawOriginal > rawAmount,
+    discountPct,
+    displayAmount: formatPlanAmount(rawAmount, true),
+    displayOriginal: formatPlanAmount(rawOriginal),
+    cycleLabel: billingCycle === 'yearly'
+      ? `/${t('plans.yearly', 'year').toLowerCase()}`
+      : `/${t('plans.monthly', 'month').toLowerCase()}`,
+    sortedFeatures: getSortedPlanFeatures(plan.features),
+    isPopular: Boolean(plan.is_popular) || Boolean(plan.badge_text),
+    badgeText: plan.badge_text || 'POPULAR',
+    cardBorder: styleConfig.highlightBorder
+      ? `1.5px solid ${styleConfig.highlightBorder}`
+      : `1px solid ${styleConfig.border}`,
+    cardShadow: styleConfig.highlightBorder
+      ? '0 12px 36px rgba(234, 179, 8, 0.12)'
+      : '0 8px 24px rgba(0,0,0,0.06)',
+    buttonBackground: isCurrent ? 'var(--bg-tertiary)' : styleConfig.accentGradient,
+    buttonColor: isCurrent ? 'var(--text-secondary)' : activeTextColor
+  };
+};
+
+const PlanCard = ({ plan, billingCycle, isCurrent, onUpgrade, t }) => {
+  const {
+    planKey,
+    styleConfig,
+    isDiscounted,
+    discountPct,
+    displayAmount,
+    displayOriginal,
+    cycleLabel,
+    sortedFeatures,
+    isPopular,
+    badgeText,
+    cardBorder,
+    cardShadow,
+    buttonBackground,
+    buttonColor
+  } = buildPlanCardMeta(plan, billingCycle, isCurrent, t);
+
+  return (
+    <div
+      style={{
+        position: 'relative',
+        background: 'var(--bg-secondary)',
+        borderRadius: '24px',
+        border: cardBorder,
+        padding: '28px 24px',
+        display: 'flex',
+        flexDirection: 'column',
+        boxShadow: cardShadow,
+        transition: 'transform 0.2s ease, box-shadow 0.2s ease'
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <span style={{ fontSize: '20px' }}>{styleConfig.icon}</span>
+          <h3 style={{ fontSize: '20px', fontWeight: 800, margin: 0, color: 'var(--text-primary)' }}>
+            {t(`plans.${planKey}`, plan.plan_name)}
+          </h3>
+        </div>
+
+        {isPopular && (
+          <span style={{
+            fontSize: '10px',
+            fontWeight: 800,
+            padding: '4px 10px',
+            borderRadius: '12px',
+            background: '#2563eb',
+            color: '#ffffff',
+            letterSpacing: '0.5px',
+            textTransform: 'uppercase'
+          }}>
+            {t(`plans.${badgeText.toLowerCase()}`, badgeText)}
+          </span>
+        )}
+      </div>
+
+      <p style={{ fontSize: '13px', color: 'var(--text-secondary)', margin: '0 0 20px 0', minHeight: '38px', lineHeight: '1.4' }}>
+        {t(`plans.${planKey}Sub`, plan.description)}
+      </p>
+
+      <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', marginBottom: '24px', flexWrap: 'wrap' }}>
+        <span style={{ fontSize: '32px', fontWeight: 900, color: 'var(--text-primary)', letterSpacing: '-0.02em' }}>
+          ₹{displayAmount}
+        </span>
+
+        {isDiscounted && (
+          <span style={{ fontSize: '16px', color: 'var(--text-secondary)', textDecoration: 'line-through', fontWeight: 600 }}>
+            ₹{displayOriginal}
+          </span>
+        )}
+
+        <span style={{ fontSize: '13px', color: 'var(--text-secondary)', fontWeight: 600 }}>
+          {cycleLabel}
+        </span>
+
+        {discountPct > 0 && (
+          <span style={{
+            fontSize: '11px',
+            fontWeight: 800,
+            padding: '2px 8px',
+            borderRadius: '8px',
+            background: '#10b981',
+            color: '#ffffff',
+            marginLeft: 'auto'
+          }}>
+            {Math.round(discountPct)}% OFF
+          </span>
+        )}
+      </div>
+
+      <button
+        type="button"
+        disabled={isCurrent}
+        onClick={() => onUpgrade(plan)}
+        style={{
+          width: '100%',
+          padding: '12px 16px',
+          borderRadius: '14px',
+          border: 'none',
+          fontSize: '14px',
+          fontWeight: 700,
+          cursor: isCurrent ? 'default' : 'pointer',
+          background: buttonBackground,
+          color: buttonColor,
+          boxShadow: isCurrent ? 'none' : '0 4px 16px rgba(0,0,0,0.15)',
+          marginBottom: '28px',
+          transition: 'transform 0.15s ease'
+        }}
+        onMouseEnter={(e) => {
+          if (!isCurrent) e.currentTarget.style.transform = 'scale(1.02)';
+        }}
+        onMouseLeave={(e) => {
+          if (!isCurrent) e.currentTarget.style.transform = 'scale(1)';
+        }}
+      >
+        {isCurrent ? t('plans.currentPlan', 'Current Plan') : t('plans.upgrade', 'Upgrade')}
+      </button>
+
+      <div style={{ height: '1px', background: 'var(--border-color)', marginBottom: '20px' }} />
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', flex: 1 }}>
+        {sortedFeatures.map((feature) => (
+          <div key={feature.feature_id || feature.feature_name} style={{ display: 'flex', alignItems: 'flex-start', gap: '10px' }}>
+            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#10b981" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, marginTop: '2px' }}>
+              <polyline points="20 6 9 17 4 12"></polyline>
+            </svg>
+            <span style={{ fontSize: '13px', color: 'var(--text-primary)', lineHeight: '1.4' }}>
+              {feature.feature_name}
+            </span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};
+
 const Plans = () => {
   const { t } = useLanguage();
   const { user: currentUser, plan: userPlan, updatePlan } = useAuth();
@@ -69,7 +264,7 @@ const Plans = () => {
       }
     };
 
-    fetchSubscriptionPlans();
+    void fetchSubscriptionPlans();
     return () => { isMounted = false; };
   }, []);
 
@@ -92,20 +287,12 @@ const Plans = () => {
     const planName = String(plan.plan_name || '').toLowerCase();
     const planId = String(plan.plan_id || '');
 
-    if (planId === currentPlanVal) return true;
-    if (currentPlanName && planName === currentPlanName) return true;
+    if (planId === currentPlanVal || (currentPlanName && planName === currentPlanName)) {
+      return true;
+    }
 
-    // Standard defaults: 1 / free, 2 / intermediate, 3 / premium
-    if ((currentPlanVal === '1' || currentPlanVal === 'free' || !currentUser?.user_plan) && planName === 'free') {
-      return true;
-    }
-    if ((currentPlanVal === '2' || currentPlanVal === 'intermediate') && planName === 'intermediate') {
-      return true;
-    }
-    if ((currentPlanVal === '3' || currentPlanVal === 'premium') && planName === 'premium') {
-      return true;
-    }
-    return false;
+    const expectedTier = PLAN_TIER_ALIASES[currentPlanVal] || (!currentUser?.user_plan ? 'free' : '');
+    return expectedTier !== '' && planName === expectedTier;
   };
 
   // Handle plan upgrade/subscription selection
@@ -150,6 +337,70 @@ const Plans = () => {
       a: 'When you choose Yearly billing, you get an instant 20% discount compared to 12 monthly payments, saving you significant money while locking in your rate for the entire year.'
     }
   ];
+
+  const renderPlansSection = () => {
+    if (loading) {
+      return (
+        <div style={{
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          minHeight: '280px',
+          gap: '16px'
+        }}>
+          <div style={{
+            width: '40px',
+            height: '40px',
+            border: '3px solid rgba(124, 58, 237, 0.2)',
+            borderTop: '3px solid #7c3aed',
+            borderRadius: '50%',
+            animation: 'spin 0.8s linear infinite'
+          }} />
+          <span style={{ fontSize: '14px', color: 'var(--text-secondary)' }}>
+            {t('plans.loading', 'Loading subscription plans...')}
+          </span>
+        </div>
+      );
+    }
+
+    if (filteredPlans.length === 0) {
+      return (
+        <div style={{
+          textAlign: 'center',
+          padding: '60px 20px',
+          background: 'var(--bg-secondary)',
+          borderRadius: '20px',
+          border: '1px solid var(--border-color)',
+          marginBottom: '36px'
+        }}>
+          <p style={{ fontSize: '15px', color: 'var(--text-secondary)', margin: 0 }}>
+            {t('plans.noPlans', 'No plans available for this billing interval.')}
+          </p>
+        </div>
+      );
+    }
+
+    return (
+      <div style={{
+        display: 'grid',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
+        gap: '24px',
+        marginBottom: '36px'
+      }}>
+        {filteredPlans.map((plan) => (
+          <PlanCard
+            key={plan.plan_id || `${plan.plan_name}-${plan.billing_interval_id}`}
+            plan={plan}
+            billingCycle={billingCycle}
+            isCurrent={isCurrentPlan(plan)}
+            onUpgrade={handleUpgradeClick}
+            t={t}
+          />
+        ))}
+      </div>
+    );
+  };
 
   return (
     <div className="plans-page-wrapper" style={{
@@ -243,205 +494,7 @@ const Plans = () => {
       </div>
 
       {/* 3-Column Pricing Cards Grid */}
-      {loading ? (
-        <div style={{
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          justifyContent: 'center',
-          minHeight: '280px',
-          gap: '16px'
-        }}>
-          <div style={{
-            width: '40px',
-            height: '40px',
-            border: '3px solid rgba(124, 58, 237, 0.2)',
-            borderTop: '3px solid #7c3aed',
-            borderRadius: '50%',
-            animation: 'spin 0.8s linear infinite'
-          }} />
-          <span style={{ fontSize: '14px', color: 'var(--text-secondary)' }}>
-            {t('plans.loading', 'Loading subscription plans...')}
-          </span>
-        </div>
-      ) : filteredPlans.length === 0 ? (
-        <div style={{
-          textAlign: 'center',
-          padding: '60px 20px',
-          background: 'var(--bg-secondary)',
-          borderRadius: '20px',
-          border: '1px solid var(--border-color)',
-          marginBottom: '36px'
-        }}>
-          <p style={{ fontSize: '15px', color: 'var(--text-secondary)', margin: 0 }}>
-            {t('plans.noPlans', 'No plans available for this billing interval.')}
-          </p>
-        </div>
-      ) : (
-        <div style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
-          gap: '24px',
-          marginBottom: '36px'
-        }}>
-          {filteredPlans.map((plan) => {
-            const planKey = (plan.plan_name || '').toLowerCase();
-            const styleConfig = PLAN_STYLES[planKey] || {
-              icon: '💎',
-              color: '#3b82f6',
-              accentGradient: 'linear-gradient(135deg, #4f46e5 0%, #6366f1 100%)',
-              border: 'var(--border-color)',
-              highlightBorder: null
-            };
-
-            const isCurrent = isCurrentPlan(plan);
-            const rawAmount = parseFloat(plan.plan_amount || 0);
-            const rawOriginal = parseFloat(plan.original_amount || 0);
-            const discountPct = parseFloat(plan.discount_percentage || 0);
-            const isDiscounted = rawOriginal > rawAmount;
-
-            const displayAmount = rawAmount === 0 ? '0' : (rawAmount % 1 === 0 ? rawAmount : rawAmount.toFixed(2));
-            const displayOriginal = rawOriginal % 1 === 0 ? rawOriginal : rawOriginal.toFixed(2);
-            const cycleLabel = billingCycle === 'yearly' ? `/${t('plans.yearly', 'year').toLowerCase()}` : `/${t('plans.monthly', 'month').toLowerCase()}`;
-
-            // Sort features by display_order
-            const sortedFeatures = Array.isArray(plan.features)
-              ? [...plan.features].sort((a, b) => (Number(a.display_order) || 0) - (Number(b.display_order) || 0))
-              : [];
-
-            const isPopular = Boolean(plan.is_popular) || Boolean(plan.badge_text);
-            const badgeText = plan.badge_text || 'POPULAR';
-
-            return (
-              <div
-                key={plan.plan_id || `${plan.plan_name}-${plan.billing_interval_id}`}
-                style={{
-                  position: 'relative',
-                  background: 'var(--bg-secondary)',
-                  borderRadius: '24px',
-                  border: styleConfig.highlightBorder ? `1.5px solid ${styleConfig.highlightBorder}` : `1px solid ${styleConfig.border}`,
-                  padding: '28px 24px',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  boxShadow: styleConfig.highlightBorder
-                    ? '0 12px 36px rgba(234, 179, 8, 0.12)'
-                    : '0 8px 24px rgba(0,0,0,0.06)',
-                  transition: 'transform 0.2s ease, box-shadow 0.2s ease'
-                }}
-              >
-                {/* Top Title & Popular Badge */}
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <span style={{ fontSize: '20px' }}>{styleConfig.icon}</span>
-                    <h3 style={{ fontSize: '20px', fontWeight: 800, margin: 0, color: 'var(--text-primary)' }}>
-                      {t(`plans.${planKey}`, plan.plan_name)}
-                    </h3>
-                  </div>
-
-                  {isPopular && (
-                    <span style={{
-                      fontSize: '10px',
-                      fontWeight: 800,
-                      padding: '4px 10px',
-                      borderRadius: '12px',
-                      background: '#2563eb',
-                      color: '#ffffff',
-                      letterSpacing: '0.5px',
-                      textTransform: 'uppercase'
-                    }}>
-                      {t(`plans.${badgeText.toLowerCase()}`, badgeText)}
-                    </span>
-                  )}
-                </div>
-
-                {/* Subtitle / Description */}
-                <p style={{ fontSize: '13px', color: 'var(--text-secondary)', margin: '0 0 20px 0', minHeight: '38px', lineHeight: '1.4' }}>
-                  {t(`plans.${planKey}Sub`, plan.description)}
-                </p>
-
-                {/* Price Row */}
-                <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', marginBottom: '24px', flexWrap: 'wrap' }}>
-                  <span style={{ fontSize: '32px', fontWeight: 900, color: 'var(--text-primary)', letterSpacing: '-0.02em' }}>
-                    ₹{displayAmount}
-                  </span>
-
-                  {isDiscounted && (
-                    <span style={{ fontSize: '16px', color: 'var(--text-secondary)', textDecoration: 'line-through', fontWeight: 600 }}>
-                      ₹{displayOriginal}
-                    </span>
-                  )}
-
-                  <span style={{ fontSize: '13px', color: 'var(--text-secondary)', fontWeight: 600 }}>
-                    {cycleLabel}
-                  </span>
-
-                  {discountPct > 0 && (
-                    <span style={{
-                      fontSize: '11px',
-                      fontWeight: 800,
-                      padding: '2px 8px',
-                      borderRadius: '8px',
-                      background: '#10b981',
-                      color: '#ffffff',
-                      marginLeft: 'auto'
-                    }}>
-                      {Math.round(discountPct)}% OFF
-                    </span>
-                  )}
-                </div>
-
-                {/* Action Button: Upgrade (shows Coming soon! popup) or Current Plan */}
-                <button
-                  type="button"
-                  disabled={isCurrent}
-                  onClick={() => handleUpgradeClick(plan)}
-                  style={{
-                    width: '100%',
-                    padding: '12px 16px',
-                    borderRadius: '14px',
-                    border: 'none',
-                    fontSize: '14px',
-                    fontWeight: 700,
-                    cursor: isCurrent ? 'default' : 'pointer',
-                    background: isCurrent 
-                      ? 'var(--bg-tertiary)' 
-                      : styleConfig.accentGradient,
-                    color: isCurrent 
-                      ? 'var(--text-secondary)' 
-                      : (styleConfig.btnTextColor || '#ffffff'),
-                    boxShadow: isCurrent 
-                      ? 'none' 
-                      : '0 4px 16px rgba(0,0,0,0.15)',
-                    marginBottom: '28px',
-                    transition: 'transform 0.15s ease'
-                  }}
-                  onMouseEnter={e => !isCurrent && (e.currentTarget.style.transform = 'scale(1.02)')}
-                  onMouseLeave={e => !isCurrent && (e.currentTarget.style.transform = 'scale(1)')}
-                >
-                  {isCurrent ? t('plans.currentPlan', 'Current Plan') : t('plans.upgrade', 'Upgrade')}
-                </button>
-
-                {/* Divider */}
-                <div style={{ height: '1px', background: 'var(--border-color)', marginBottom: '20px' }} />
-
-                {/* Features List */}
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', flex: 1 }}>
-                  {sortedFeatures.map((feature) => (
-                    <div key={feature.feature_id || feature.feature_name} style={{ display: 'flex', alignItems: 'flex-start', gap: '10px' }}>
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#10b981" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, marginTop: '2px' }}>
-                        <polyline points="20 6 9 17 4 12"></polyline>
-                      </svg>
-                      <span style={{ fontSize: '13px', color: 'var(--text-primary)', lineHeight: '1.4' }}>
-                        {feature.feature_name}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
+      {renderPlansSection()}
 
       {/* Special Offer Luxury Banner */}
       <div style={{
@@ -523,11 +576,11 @@ const Plans = () => {
           maxWidth: '820px',
           margin: '0 auto'
         }}>
-          {faqs.map((faq, index) => {
-            const isOpen = activeFaq === index;
+          {faqs.map((faq) => {
+            const isOpen = activeFaq === faq.q;
             return (
               <div
-                key={index}
+                key={faq.q}
                 style={{
                   background: 'var(--bg-secondary)',
                   border: '1px solid var(--border-color)',
@@ -539,7 +592,7 @@ const Plans = () => {
               >
                 <button
                   type="button"
-                  onClick={() => setActiveFaq(isOpen ? null : index)}
+                  onClick={() => setActiveFaq(isOpen ? null : faq.q)}
                   style={{
                     width: '100%',
                     padding: '18px 20px',
@@ -591,21 +644,31 @@ const Plans = () => {
           style={{
             position: 'fixed',
             inset: 0,
-            background: 'rgba(0, 0, 0, 0.75)',
-            backdropFilter: 'blur(8px)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
             zIndex: 10000,
             padding: '20px'
           }}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) {
-              setCustomAlert(prev => ({ ...prev, show: false }));
-            }
-          }}
         >
+          <button
+            type="button"
+            aria-label="Close alert dialog"
+            onClick={() => setCustomAlert(prev => ({ ...prev, show: false }))}
+            style={{
+              position: 'fixed',
+              inset: 0,
+              width: '100%',
+              height: '100%',
+              border: 'none',
+              background: 'rgba(0, 0, 0, 0.75)',
+              backdropFilter: 'blur(8px)',
+              cursor: 'default'
+            }}
+          />
           <div style={{
+            position: 'relative',
+            zIndex: 1,
             maxWidth: '380px',
             width: '100%',
             textAlign: 'center',

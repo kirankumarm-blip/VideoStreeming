@@ -1,6 +1,60 @@
 import React from 'react';
 import { useLanguage } from '../../context/LanguageContext';
 
+const StudyRoomMessageItem = ({ msg }) => {
+  if (msg.isSystem) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', alignSelf: 'center', maxWidth: '90%' }}>
+        <div style={{
+          padding: '4px 10px',
+          borderRadius: '12px',
+          background: 'rgba(99, 102, 241, 0.15)',
+          border: '1px dashed rgba(99, 102, 241, 0.3)',
+          color: '#c7d2fe',
+          fontSize: '11px',
+          lineHeight: '1.4',
+          wordBreak: 'break-word',
+          textAlign: 'center'
+        }}>
+          {msg.text}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', alignSelf: 'flex-start', maxWidth: '85%' }}>
+      <div style={{
+        fontSize: '10px',
+        color: '#a5b4fc',
+        fontWeight: 600,
+        marginBottom: '2px',
+        display: 'flex',
+        alignItems: 'center',
+        gap: '6px'
+      }}>
+        <span>{msg.senderName || 'Peer'}</span>
+        <span style={{ color: '#64748b' }}>
+          {msg.timestamp ? new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}
+        </span>
+      </div>
+      <div style={{
+        padding: '8px 12px',
+        borderRadius: '10px',
+        background: 'rgba(255, 255, 255, 0.08)',
+        border: '1px solid rgba(255, 255, 255, 0.06)',
+        color: '#f1f5f9',
+        fontSize: '12px',
+        lineHeight: '1.4',
+        wordBreak: 'break-word',
+        textAlign: 'left'
+      }}>
+        {msg.text}
+      </div>
+    </div>
+  );
+};
+
 const StudyRoomChat = ({
   activeStudyRoom,
   showStudyRoomDrawer,
@@ -150,9 +204,11 @@ const StudyRoomChat = ({
             whiteSpace: 'nowrap'
           }}>
             <span style={{ fontSize: '11px', color: '#94a3b8', fontWeight: 600 }}>Active ({studyRoomMembers.length}):</span>
-            {studyRoomMembers.map((m, idx) => (
+            {studyRoomMembers.map((m) => {
+              const memberKey = typeof m === 'string' ? m : (m.id || m.user_id || m.username || JSON.stringify(m));
+              return (
               <span 
-                key={idx}
+                key={memberKey}
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',
@@ -167,7 +223,8 @@ const StudyRoomChat = ({
                 <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: '#10b981' }} />
                 {m.username || 'Learner'}
               </span>
-            ))}
+              );
+            })}
           </div>
 
           {/* Chat Messages Stream */}
@@ -191,49 +248,11 @@ const StudyRoomChat = ({
                 No messages yet. Ask a question or share a note!
               </div>
             ) : (
-              studyRoomMessages.map((msg, idx) => (
-                <div 
-                  key={idx}
-                  style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    alignSelf: msg.isSystem ? 'center' : 'flex-start',
-                    maxWidth: msg.isSystem ? '90%' : '85%'
-                  }}
-                >
-                  {!msg.isSystem && (
-                    <div style={{
-                      fontSize: '10px',
-                      color: '#a5b4fc',
-                      fontWeight: 600,
-                      marginBottom: '2px',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '6px'
-                    }}>
-                      <span>{msg.senderName || 'Peer'}</span>
-                      <span style={{ color: '#64748b' }}>
-                        {msg.timestamp ? new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}
-                      </span>
-                    </div>
-                  )}
-
-                  <div style={{
-                    padding: msg.isSystem ? '4px 10px' : '8px 12px',
-                    borderRadius: msg.isSystem ? '12px' : '10px',
-                    background: msg.isSystem 
-                      ? 'rgba(99, 102, 241, 0.15)' 
-                      : 'rgba(255, 255, 255, 0.08)',
-                    border: msg.isSystem ? '1px dashed rgba(99, 102, 241, 0.3)' : '1px solid rgba(255, 255, 255, 0.06)',
-                    color: msg.isSystem ? '#c7d2fe' : '#f1f5f9',
-                    fontSize: msg.isSystem ? '11px' : '12px',
-                    lineHeight: '1.4',
-                    wordBreak: 'break-word',
-                    textAlign: msg.isSystem ? 'center' : 'left'
-                  }}>
-                    {msg.text}
-                  </div>
-                </div>
+              studyRoomMessages.map((msg) => (
+                <StudyRoomMessageItem
+                  key={msg.id || `${msg.timestamp || ''}-${msg.senderName || 'sys'}-${msg.text || ''}`}
+                  msg={msg}
+                />
               ))
             )}
           </div>
@@ -248,13 +267,13 @@ const StudyRoomChat = ({
             borderTop: '1px solid rgba(255, 255, 255, 0.05)'
           }}>
             {[
-              { label: '🤔 Confused', text: 'Could you replay that part? Confused on that step!' },
-              { label: '💡 Understood', text: 'Understood now, great explanation!' },
-              { label: '⏸️ Hold on', text: 'Can we pause for 30s to take notes?' },
-              { label: '🔥 Great lesson', text: 'Awesome chapter! Very clear.' }
-            ].map((chip, idx) => (
+              { id: 'confused', label: '🤔 Confused', text: 'Could you replay that part? Confused on that step!' },
+              { id: 'understood', label: '💡 Understood', text: 'Understood now, great explanation!' },
+              { id: 'hold-on', label: '⏸️ Hold on', text: 'Can we pause for 30s to take notes?' },
+              { id: 'great-lesson', label: '🔥 Great lesson', text: 'Awesome chapter! Very clear.' }
+            ].map((chip) => (
               <button
-                key={idx}
+                key={chip.id}
                 type="button"
                 onClick={() => handleSendStudyMessage(chip.text)}
                 style={{
