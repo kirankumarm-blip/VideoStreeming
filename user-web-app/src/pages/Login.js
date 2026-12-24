@@ -7,6 +7,7 @@ import { useLanguage } from '../context/LanguageContext';
 import { validatePassword } from '../utils/passwordPolicy';
 import logoImg from '../assets/logo.png';
 import logger from '../utils/logger';
+import { ERROR_CATALOG, extractServerErrorCode, resolveCatalogErrorMessage } from '@xlurn/shared/errorCodes';
 
 const unwrapPayloadObject = (rawPayload) => {
   const firstItem = Array.isArray(rawPayload) ? (rawPayload[0] || {}) : (rawPayload || {});
@@ -413,7 +414,14 @@ const OtpVerificationForm = ({ otpCode, setOtpCode, loading, timer, onResend, on
   </form>
 );
 
-const handleLoginRequestError = (err, showError) => {
+const handleLoginRequestError = (err, showError, t) => {
+  const serverCode = extractServerErrorCode(err);
+  const catalogKey = serverCode ? ERROR_CATALOG[serverCode] : null;
+  if (catalogKey) {
+    showError(resolveCatalogErrorMessage(err, t));
+    return;
+  }
+
   const status = err?.status || err?.statusCode || err?.response?.status;
   const errMsg = String(err?.message || err || '');
   if (status === 401 || status === '401') {
@@ -426,10 +434,6 @@ const handleLoginRequestError = (err, showError) => {
       null,
       'Access Denied'
     );
-    return;
-  }
-  if (status === 430 || status === '430' || errMsg.includes('430')) {
-    showError('Your account has been deactivated. Please contact your administrator for assistance.');
     return;
   }
   showError(err?.message || 'Login failed. Please check your credentials.');
@@ -758,7 +762,7 @@ const Login = ({ initialAuthMode }) => {
         setTimerActive(true);
       });
     } catch (err) {
-      handleLoginRequestError(err, showError);
+      handleLoginRequestError(err, showError, t);
     } finally {
       setLoading(false);
     }

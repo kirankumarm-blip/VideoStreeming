@@ -1,7 +1,9 @@
-import React from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import PaginatedTable, { UserAvatar, TableStatusBadge, TableRoleBadge, TableActionButton } from '../../components/PaginatedTable';
 import PremiumSelect from '../../components/PremiumSelect';
 import PremiumDatePicker from '../../components/PremiumDatePicker';
+import { api as defaultApi } from '../../services/api';
+import logger from '../../utils/logger';
 import { formatDate } from '../../utils/dateFormatter';
 import { formatMetricValue } from '../../utils/metricFormatter';
 import { DEFAULT_COUNTRY, unwrapJsonRecord } from './superAdminHelpers';
@@ -422,46 +424,142 @@ const PERM_ROWS = [
 
 const PERM_ROLES = ['moderator', 'content_manager', 'revenue_manager', 'support_admin', 'technical_admin'];
 
-export const AdminPermissionsSection = ({ showSuccess }) => (
-  <div className="animate-fade-in glass-card">
-    <h2 style={{ fontSize: '20px', marginBottom: '24px' }}>Admin Permissions Matrix</h2>
-    <p style={{ color: 'var(--text-secondary)', fontSize: '13px', marginBottom: '24px' }}>
-      Assign capabilities and dashboard visibility settings across administrator access groups.
-    </p>
-    <div className="table-container">
-      <table className="data-table">
-        <thead>
-          <tr>
-            <th>Module / Role</th>
-            <th>Moderator</th>
-            <th>Content Manager</th>
-            <th>Revenue Manager</th>
-            <th>Support Admin</th>
-            <th>Technical Admin</th>
-          </tr>
-        </thead>
-        <tbody>
-          {PERM_ROWS.map((row) => (
-            <tr key={row.key}>
-              <td style={{ fontWeight: 600 }}>{row.module}</td>
-              {PERM_ROLES.map((role) => (
-                <td key={role} style={{ textAlign: 'center' }}>
-                  <input
-                    type="checkbox"
-                    aria-label={`${row.module} - ${role}`}
-                    defaultChecked={row.defaults.includes(role)}
-                  />
-                </td>
-              ))}
+export const buildDefaultPermissionsMatrix = () => {
+  const initial = {};
+  for (const row of PERM_ROWS) {
+    const roleMap = {};
+    for (const role of PERM_ROLES) {
+      roleMap[role] = row.defaults.includes(role);
+    }
+    initial[row.key] = roleMap;
+  }
+  return initial;
+};
+
+export const normalizePermissionsMatrix = (rawPayload) => {
+  const source = rawPayload?.permissions && typeof rawPayload.permissions === 'object'
+    ? rawPayload.permissions
+    : rawPayload;
+  const base = buildDefaultPermissionsMatrix();
+  if (!source || typeof source !== 'object') {
+    return base;
+  }
+
+  for (const row of PERM_ROWS) {
+    const rowData = source[row.key];
+    if (rowData && typeof rowData === 'object') {
+      for (const role of PERM_ROLES) {
+        if (typeof rowData[role] === 'boolean') {
+          base[row.key][role] = rowData[role];
+        }
+      }
+    }
+  }
+  return base;
+};
+
+export const AdminPermissionsSection = ({ api: apiProp, showSuccess, showError }) => {
+  const apiClient = apiProp || defaultApi;
+  const [matrix, setMatrix] = useState(buildDefaultPermissionsMatrix);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+
+  const loadPermissions = useCallback(async () => {
+    setLoading(true);
+    try {
+      const response = await apiClient?.permissions?.getMatrix?.();
+      if (response) {
+        setMatrix(normalizePermissionsMatrix(response));
+      }
+    } catch (err) {
+      logger.warn('Failed to load admin permissions matrix; using defaults:', err);
+    } finally {
+      setLoading(false);
+    }
+  }, [apiClient]);
+
+  useEffect(() => {
+    void loadPermissions();
+  }, [loadPermissions]);
+
+  const handleTogglePermission = (moduleKey, roleKey) => {
+    setMatrix((prev) => ({
+      ...prev,
+      [moduleKey]: {
+        ...prev[moduleKey],
+        [roleKey]: !prev[moduleKey]?.[roleKey]
+      }
+    }));
+  };
+
+  const handleSavePermissions = async () => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      const response = await apiClient.permissions.updateMatrix(matrix);
+      if (response?.success === false) {
+        throw new Error(response?.message || 'Failed to update permissions matrix');
+      }
+      if (response?.permissions) {
+        setMatrix(normalizePermissionsMatrix(response.permissions));
+      }
+      showSuccess?.(response?.message || 'Permissions matrix updated successfully!');
+    } catch (err) {
+      logger.error('Failed to save permissions matrix:', err);
+      showError?.(err?.message || 'Failed to save permissions matrix.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="animate-fade-in glass-card">
+      <h2 style={{ fontSize: '20px', marginBottom: '24px' }}>Admin Permissions Matrix</h2>
+      <p style={{ color: 'var(--text-secondary)', fontSize: '13px', marginBottom: '24px' }}>
+        Assign capabilities and dashboard visibility settings across administrator access groups.
+      </p>
+      <div className="table-container">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>Module / Role</th>
+              <th>Moderator</th>
+              <th>Content Manager</th>
+              <th>Revenue Manager</th>
+              <th>Support Admin</th>
+              <th>Technical Admin</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {PERM_ROWS.map((row) => (
+              <tr key={row.key}>
+                <td style={{ fontWeight: 600 }}>{row.module}</td>
+                {PERM_ROLES.map((role) => (
+                  <td key={role} style={{ textAlign: 'center' }}>
+                    <input
+                      type="checkbox"
+                      aria-label={`${row.module} - ${role}`}
+                      checked={Boolean(matrix[row.key]?.[role])}
+                      disabled={loading || saving}
+                      onChange={() => handleTogglePermission(row.key, role)}
+                    />
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '24px' }}>
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={loading || saving}
+          onClick={handleSavePermissions}
+        >
+          {saving ? 'Saving...' : 'Save Changes'}
+        </button>
+      </div>
     </div>
-    <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '24px' }}>
-      <button type="button" className="btn btn-primary" onClick={() => showSuccess('Permissions matrix updated successfully!')}>
-        Save Changes
-      </button>
-    </div>
-  </div>
-);
+  );
+};

@@ -8,6 +8,7 @@ import LiveWebcasts from './LiveWebcasts';
 import ThreeDLoader from '../components/ThreeDLoader';
 import logger from '../utils/logger';
 import { toast } from '../context/ToastContext';
+import { resolveCatalogErrorMessage } from '@xlurn/shared/errorCodes';
 
 import {
   deduplicateSubCategories,
@@ -1608,10 +1609,8 @@ const AdminDashboard = ({ isSidebarOpen, toggleSidebar, theme, activeTabOverride
         showSuccess('Author admin deleted successfully!');
       } catch (err) {
         logger.error('Failed to delete author admin:', err);
-        const status = err?.status || err?.statusCode || err?.response?.status;
-        const rawMsg = err?.message || 'Failed to delete author admin';
-        const isActiveUserErr = status === 310 || status === '310' || String(rawMsg).includes('310') || String(err).includes('310');
-        showError(isActiveUserErr ? 'Unable to delete, Active users are online!' : rawMsg);
+        const fallbackMsg = err?.message || 'Failed to delete author admin';
+        showError(resolveCatalogErrorMessage(err, t, fallbackMsg));
       }
     });
   };

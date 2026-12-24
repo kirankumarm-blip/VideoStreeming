@@ -653,7 +653,10 @@ const translations = {
     'liveClass.nextSessionPrefix': 'Next session',
     'liveClass.noSessionsScheduled': 'No sessions scheduled yet.',
     'liveClass.checkingStatus': 'Checking live status...',
-    'liveClass.statusUnavailable': 'Live session status unavailable'
+    'liveClass.statusUnavailable': 'Live session status unavailable',
+    'errors.activeUsersOnline': 'Unable to delete, Active users are online!',
+    'errors.clientActiveUsersOnline': 'Unable to delete client: Active users are currently online.',
+    'errors.accountDeactivated': 'Your account has been deactivated. Please contact your administrator for assistance.'
   },
   hi: {
     // --- Master Multilingual Extension (hi) ---
@@ -1172,7 +1175,10 @@ const translations = {
     'liveClass.nextSessionPrefix': 'अगला सत्र',
     'liveClass.noSessionsScheduled': 'अभी कोई सत्र निर्धारित नहीं है।',
     'liveClass.checkingStatus': 'लाइव स्थिति जांची जा रही है...',
-    'liveClass.statusUnavailable': 'लाइव सत्र स्थिति अनुपलब्ध है'
+    'liveClass.statusUnavailable': 'लाइव सत्र स्थिति अनुपलब्ध है',
+    'errors.activeUsersOnline': 'हटाने में असमर्थ, सक्रिय उपयोगकर्ता अभी ऑनलाइन हैं!',
+    'errors.clientActiveUsersOnline': 'क्लाइंट को हटाने में असमर्थ: सक्रिय उपयोगकर्ता अभी ऑनलाइन हैं।',
+    'errors.accountDeactivated': 'आपका खाता निष्क्रिय कर दिया गया है। सहायता के लिए कृपया अपने व्यवस्थापक से संपर्क करें।'
   },
   kn: {
     // --- Master Multilingual Extension (kn) ---
@@ -1691,8 +1697,24 @@ const translations = {
     'liveClass.nextSessionPrefix': 'ಮುಂದಿನ ಸೆಷನ್',
     'liveClass.noSessionsScheduled': 'ಇನ್ನೂ ಯಾವುದೇ ಸೆಷನ್ ನಿಗದಿಯಾಗಿಲ್ಲ.',
     'liveClass.checkingStatus': 'ಲೈವ್ ಸ್ಥಿತಿಯನ್ನು ಪರಿಶೀಲಿಸಲಾಗುತ್ತಿದೆ...',
-    'liveClass.statusUnavailable': 'ಲೈವ್ ಸೆಷನ್ ಸ್ಥಿತಿ ಲಭ್ಯವಿಲ್ಲ'
+    'liveClass.statusUnavailable': 'ಲೈವ್ ಸೆಷನ್ ಸ್ಥಿತಿ ಲಭ್ಯವಿಲ್ಲ',
+    'errors.activeUsersOnline': 'ಅಳಿಸಲು ಸಾಧ್ಯವಾಗಲಿಲ್ಲ, ಸಕ್ರಿಯ ಬಳಕೆದಾರರು ಆನ್‌ಲೈನ್‌ನಲ್ಲಿ ಇದ್ದಾರೆ!',
+    'errors.clientActiveUsersOnline': 'ಕ್ಲೈಂಟ್ ಅನ್ನು ಅಳಿಸಲು ಸಾಧ್ಯವಾಗಲಿಲ್ಲ: ಸಕ್ರಿಯ ಬಳಕೆದಾರರು ಪ್ರಸ್ತುತ ಆನ್‌ಲೈನ್‌ನಲ್ಲಿ ಇದ್ದಾರೆ.',
+    'errors.accountDeactivated': 'ನಿಮ್ಮ ಖಾತೆಯನ್ನು ನಿಷ್ಕ್ರಿಯಗೊಳಿಸಲಾಗಿದೆ. ಸಹಾಯಕ್ಕಾಗಿ ದಯವಿಟ್ಟು ನಿಮ್ಮ ನಿರ್ವಾಹಕರನ್ನು ಸಂಪರ್ಕಿಸಿ.'
   }
+};
+
+export const getActiveLanguage = () =>
+  (typeof localStorage !== 'undefined' ? localStorage.getItem('language') : null) || 'en';
+
+export const translate = (key, defaultText = '', lang = getActiveLanguage()) => {
+  if (translations[lang]?.[key]) {
+    return translations[lang][key];
+  }
+  if (translations.en?.[key]) {
+    return translations.en[key];
+  }
+  return defaultText || key;
 };
 
 export const LanguageProvider = ({ children }) => {
@@ -1706,16 +1728,7 @@ export const LanguageProvider = ({ children }) => {
   }, []);
 
   const t = useCallback(
-    (key, defaultText = '') => {
-      if (translations[language]?.[key]) {
-        return translations[language][key];
-      }
-      // Fallback to English
-      if (translations['en'][key]) {
-        return translations['en'][key];
-      }
-      return defaultText || key;
-    },
+    (key, defaultText = '') => translate(key, defaultText, language),
     [language]
   );
 

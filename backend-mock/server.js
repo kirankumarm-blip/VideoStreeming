@@ -9,6 +9,7 @@ const multer = require('multer');
 const http = require('http');
 const { WebSocketServer, WebSocket } = require('ws');
 const { executeCatalogSearch } = require('./searchHelper');
+const { SERVER_ERROR_CODES } = require('../packages/shared/errorCodes');
 const {
   SESSION_TTL_MS,
   resolveVerifiedTokenExpiryMs,
@@ -384,8 +385,11 @@ app.post(['/api/auth/login', '/vdlogin'], authRateLimiter, (req, res) => {
     return res.status(400).json({ message: "Invalid email or password" });
   }
 
-  if (user.status === 'disabled') {
-    return res.status(403).json({ message: "Your account has been disabled" });
+  if (user.status === 'disabled' || user.status === 'inactive' || user.status === 'deactivated') {
+    return res.status(403).json({
+      code: SERVER_ERROR_CODES.ACCOUNT_DEACTIVATED,
+      message: "Your account has been deactivated. Please contact your administrator for assistance."
+    });
   }
 
   const validPassword = bcrypt.compareSync(password, user.password);
@@ -1160,6 +1164,76 @@ app.post('/vdDrafts', handleVdDrafts);
 app.post('/api/vdDrafts', handleVdDrafts);
 app.post('/webhook/vdDrafts', handleVdDrafts);
 
+// ================= ADMIN PERMISSIONS MATRIX MODULE =================
+const DEFAULT_ADMIN_PERMISSIONS = {
+  user: { moderator: false, content_manager: false, revenue_manager: false, support_admin: true, technical_admin: true },
+  content: { moderator: true, content_manager: true, revenue_manager: false, support_admin: false, technical_admin: true },
+  revenue: { moderator: false, content_manager: false, revenue_manager: true, support_admin: false, technical_admin: true },
+  notifications: { moderator: false, content_manager: true, revenue_manager: false, support_admin: false, technical_admin: true },
+  settings: { moderator: false, content_manager: false, revenue_manager: false, support_admin: false, technical_admin: true }
+};
+
+const sanitizeAdminPermissionsPayload = (rawPermissions, existingPermissions = DEFAULT_ADMIN_PERMISSIONS) => {
+  const sanitized = {};
+  for (const moduleKey of Object.keys(DEFAULT_ADMIN_PERMISSIONS)) {
+    const defaultRow = DEFAULT_ADMIN_PERMISSIONS[moduleKey];
+    const currentRow = existingPermissions?.[moduleKey] || defaultRow;
+    const incomingRow = rawPermissions?.[moduleKey] || {};
+    sanitized[moduleKey] = {};
+    for (const roleKey of Object.keys(defaultRow)) {
+      if (typeof incomingRow[roleKey] === 'boolean') {
+        sanitized[moduleKey][roleKey] = incomingRow[roleKey];
+      } else if (typeof currentRow[roleKey] === 'boolean') {
+        sanitized[moduleKey][roleKey] = currentRow[roleKey];
+      } else {
+        sanitized[moduleKey][roleKey] = defaultRow[roleKey];
+      }
+    }
+  }
+  return sanitized;
+};
+
+const handleVdPermissions = (req, res) => {
+  const token = extractTokenFromRequest(req);
+  const decoded = verifyTokenPayload(token, { jwtSecret: JWT_SECRET, jwtRefreshSecret: JWT_REFRESH_SECRET });
+  if (!decoded || decoded.role !== 'super_admin') {
+    return res.status(403).json({ message: 'Super Admin authorization required for permissions management' });
+  }
+
+  const db = readDB();
+  if (!db.admin_permissions) {
+    db.admin_permissions = sanitizeAdminPermissionsPayload(DEFAULT_ADMIN_PERMISSIONS);
+    writeDB(db);
+  }
+
+  const formstep = req.body.formstep || req.body.formStep;
+  if (formstep === 'updatePermissions' || formstep === 'savePermissions' || formstep === 'update') {
+    if (!req.body.permissions || typeof req.body.permissions !== 'object' || Array.isArray(req.body.permissions)) {
+      return res.status(400).json({ message: 'Invalid permissions matrix payload' });
+    }
+    db.admin_permissions = sanitizeAdminPermissionsPayload(req.body.permissions, db.admin_permissions);
+    db.admin_permissions_updated_at = new Date().toISOString();
+    writeDB(db);
+    return res.json({
+      success: true,
+      message: 'Permissions matrix updated successfully!',
+      permissions: db.admin_permissions,
+      updatedAt: db.admin_permissions_updated_at
+    });
+  }
+
+  return res.json({
+    success: true,
+    permissions: db.admin_permissions,
+    updatedAt: db.admin_permissions_updated_at || null
+  });
+};
+
+app.all([
+  '/vd_permissions', '/api/vd_permissions', '/webhook/vd_permissions',
+  '/vdPermissions', '/api/vdPermissions', '/webhook/vdPermissions'
+], handleVdPermissions);
+
 // ================= BULK UPLOAD MODULE =================
 const handleVdBulkUpload = (req, res) => {
   const token = extractTokenFromRequest(req);
@@ -1283,6 +1357,15 @@ const handleVdClients = (req, res) => {
 
   if (formstep === 'delete client' || formstep === 'deleteClient') {
     const clientId = String(req.body.id);
+    const hasOnlineUsers = (db.users || []).some(
+      u => String(u.client_id || '') === clientId && (u.is_online === true || u.isOnline === true || String(u.online_status || '').toLowerCase() === 'online')
+    );
+    if (hasOnlineUsers) {
+      return res.status(409).json({
+        code: SERVER_ERROR_CODES.CLIENT_ACTIVE_USERS_ONLINE,
+        message: 'Unable to delete client: Active users are currently online.'
+      });
+    }
     db.clients = db.clients.filter(c => String(c.id) !== clientId);
     writeDB(db);
     return res.json({ success: true, message: "Client deleted successfully" });

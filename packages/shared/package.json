@@ -6,6 +6,7 @@
   "main": "roles.js",
   "exports": {
     "./roles": "./roles.js",
+    "./errorCodes": "./errorCodes.js",
     "./package.json": "./package.json"
   }
 }

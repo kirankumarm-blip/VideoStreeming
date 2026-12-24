@@ -1,4 +1,5 @@
 import logger from '../../utils/logger';
+import { resolveCatalogErrorMessage } from '@xlurn/shared/errorCodes';
 import { getAssetUrl } from '../../utils/assetUrl';
 import { decryptUrl } from '../../utils/crypto';
 import { validateInternationalPhoneNumber } from '../../components/InternationalPhoneInput';
@@ -400,17 +401,8 @@ export const buildAuthorAdminSubmissionPayload = ({ form, country, phoneValidati
   };
 };
 
-export const resolveDeleteErrorMessage = (err, defaultMsg) => {
-  const msg = err?.message || defaultMsg;
-  const status = err?.status || err?.statusCode || err?.response?.status;
-  if (status === 310 || status === '310' || String(msg).includes('310') || String(err).includes('310')) {
-    return 'Unable to delete, Active users are online!';
-  }
-  if (status === 421 || status === '421' || String(msg).includes('421') || String(err).includes('421')) {
-    return 'Unable to delete client: Active users are currently online.';
-  }
-  return msg;
-};
+export const resolveDeleteErrorMessage = (err, defaultMsg, t) =>
+  resolveCatalogErrorMessage(err, t, defaultMsg);
 
 export const isDuplicateError410 = (err) => {
   const msg = String(err?.message || '').toLowerCase();

@@ -7,6 +7,33 @@ import { useAuth } from '../context/AuthContext';
 import logoImg from '../assets/logo.png';
 import logger from '../utils/logger';
 import { validatePassword } from '../utils/passwordPolicy';
+import { ERROR_CATALOG, extractServerErrorCode } from '@xlurn/shared/errorCodes';
+
+const resolveAdminLoginError = (err, t, showError, setError) => {
+  const serverCode = extractServerErrorCode(err);
+  const catalogKey = serverCode ? ERROR_CATALOG[serverCode] : null;
+  if (catalogKey) {
+    const localizedMsg = t(catalogKey);
+    showError(localizedMsg);
+    setError(localizedMsg);
+    return;
+  }
+
+  const status = err?.status || err?.statusCode || err?.response?.status;
+  const errMsg = String(err?.message || err || '');
+  const fallbackMsg = err?.message || 'Login failed. Please check your credentials.';
+  if (status === 401 || status === '401') {
+    showError('Invalid Credentials');
+  } else if (status === 404 || status === '404' || errMsg.includes('404')) {
+    const errorMsg = 'This account does not have administrative privileges. Please use the Learner Portal to sign in.';
+    showError(errorMsg, null, 'Access Denied');
+    setError(errorMsg);
+    return;
+  } else {
+    showError(fallbackMsg);
+  }
+  setError(fallbackMsg);
+};
 
 const unwrapAuthPayload = (rawResponse) => {
   const row = Array.isArray(rawResponse) ? (rawResponse[0] || {}) : (rawResponse || {});
@@ -507,21 +534,7 @@ const Login = () => {
         setTimerActive(true);
       });
     } catch (err) {
-      const status = err?.status || err?.statusCode || err?.response?.status;
-      const errMsg = String(err?.message || err || '');
-      if (status === 401 || status === '401') {
-        showError('Invalid Credentials');
-      } else if (status === 404 || status === '404' || errMsg.includes('404')) {
-        const errorMsg = 'This account does not have administrative privileges. Please use the Learner Portal to sign in.';
-        showError(errorMsg, null, 'Access Denied');
-        setError(errorMsg);
-        return;
-      } else if (status === 430 || status === '430' || errMsg.includes('430')) {
-        showError('Your account has been deactivated. Please contact your administrator for assistance.');
-      } else {
-        showError(err?.message || 'Login failed. Please check your credentials.');
-      }
-      setError(err?.message || 'Login failed. Please check your credentials.');
+      resolveAdminLoginError(err, t, showError, setError);
     } finally {
       setLoading(false);
     }

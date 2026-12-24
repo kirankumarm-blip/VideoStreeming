@@ -2,7 +2,7 @@ const fs = require('fs');
 const path = require('path');
 
 const sharedDir = __dirname;
-const filesToSync = ['package.json', 'roles.js'];
+const filesToSync = ['package.json', 'roles.js', 'errorCodes.js'];
 
 const syncTarget = (appRoot) => {
   const destDir = path.join(appRoot, 'node_modules', '@xlurn', 'shared');

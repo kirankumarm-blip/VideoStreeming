@@ -1,4 +1,6 @@
 import { isLearnerRole } from '@xlurn/shared/roles';
+import { ERROR_CATALOG, extractServerErrorCode } from '@xlurn/shared/errorCodes';
+import { translate } from '../context/LanguageContext';
 import { getAssetBaseUrl } from '../utils/assetUrl';
 import { getApiBaseUrl, validateApiOrigin } from '../utils/apiUrl';
 import { getConfiguredWebhookBaseUrl } from '../utils/envConfig';
@@ -644,10 +646,22 @@ const LIST_FORM_STEPS = new Set([
   'list'
 ]);
 
-const STATUS_ERROR_MESSAGES = {
-  310: 'Unable to delete, Active users are online!',
-  421: 'Unable to delete client: Active users are currently online.',
-  430: 'Your account has been deactivated. Please contact your administrator for assistance.'
+const resolveHttpErrorMessage = (errorData, status, cleanEndpoint) => {
+  const serverCode = extractServerErrorCode(errorData, status);
+  const catalogKey = serverCode ? ERROR_CATALOG[serverCode] : null;
+  if (catalogKey) {
+    return { errMsg: translate(catalogKey) || catalogKey, serverCode };
+  }
+
+  let errMsg = errorData.message || errorData.error || `Request failed with status ${status}`;
+  const isClientEndpoint = cleanEndpoint.toLowerCase().includes('client');
+  if (status === 410 && isClientEndpoint) {
+    errMsg = 'Client already exist';
+  } else if (status === 433 && isClientEndpoint) {
+    errMsg = 'Phone number already exist';
+  }
+
+  return { errMsg, serverCode };
 };
 
 const stripTrailingSlashes = (value) => {
@@ -775,20 +789,12 @@ const refreshOnUnauthorized = async (url, config) => {
 
 const buildHttpError = async (response, cleanEndpoint) => {
   const errorData = await response.json().catch(() => ({}));
-  let errMsg = errorData.message || errorData.error || `Request failed with status ${response.status}`;
-  const isClientEndpoint = cleanEndpoint.toLowerCase().includes('client');
-
-  if (STATUS_ERROR_MESSAGES[response.status]) {
-    errMsg = STATUS_ERROR_MESSAGES[response.status];
-  } else if (response.status === 410 && isClientEndpoint) {
-    errMsg = 'Client already exist';
-  } else if (response.status === 433 && isClientEndpoint) {
-    errMsg = 'Phone number already exist';
-  }
+  const { errMsg, serverCode } = resolveHttpErrorMessage(errorData, response.status, cleanEndpoint);
 
   const error = new Error(errMsg);
   error.status = response.status;
   error.statusCode = response.status;
+  error.code = serverCode;
   error.isForbidden = response.status === 403;
   error.data = errorData;
   return error;
@@ -2398,6 +2404,28 @@ export const api = {
       return request('/vd_drafts', {
         method: 'POST',
         body: JSON.stringify(payload)
+      });
+    }
+  },
+  permissions: {
+    getMatrix: () => {
+      return request('/vd_permissions', {
+        method: 'POST',
+        body: JSON.stringify({
+          formstep: 'getPermissions',
+          formStep: 'getPermissions'
+        })
+      });
+    },
+    updateMatrix: (permissionsMatrix, metadata = {}) => {
+      return request('/vd_permissions', {
+        method: 'POST',
+        body: JSON.stringify({
+          formstep: 'updatePermissions',
+          formStep: 'updatePermissions',
+          permissions: permissionsMatrix,
+          ...metadata
+        })
       });
     }
   },

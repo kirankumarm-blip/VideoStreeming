@@ -588,7 +588,10 @@ const translations = {
     'liveClass.cameraNotice': 'Webcam access was not granted. Using local high-definition lecture broadcast video.',
     'liveClass.minOptionsAlert': 'Please provide at least 2 options for the poll.',
     'liveClass.chatInputPlaceholder': 'Send broadcast announcement or reply...',
-    'liveClass.emptyChat': 'Chat messages from students will appear here in real time.'
+    'liveClass.emptyChat': 'Chat messages from students will appear here in real time.',
+    'errors.activeUsersOnline': 'Unable to delete, Active users are online!',
+    'errors.clientActiveUsersOnline': 'Unable to delete client: Active users are currently online.',
+    'errors.accountDeactivated': 'Your account has been deactivated. Please contact your administrator for assistance.'
   },
   hi: {
     // --- Master Multilingual Extension (hi) ---
@@ -1041,6 +1044,10 @@ const translations = {
     'liveClass.minOptionsAlert': 'कृपया पोल के लिए कम से कम 2 विकल्प प्रदान करें।',
     'liveClass.chatInputPlaceholder': 'घोषणा या उत्तर भेजें...',
     'liveClass.emptyChat': 'छात्रों के चैट संदेश यहां रीयल-टाइम में दिखाई देंगे।'
+    ,
+    'errors.activeUsersOnline': 'हटाने में असमर्थ, सक्रिय उपयोगकर्ता अभी ऑनलाइन हैं!',
+    'errors.clientActiveUsersOnline': 'क्लाइंट को हटाने में असमर्थ: सक्रिय उपयोगकर्ता अभी ऑनलाइन हैं।',
+    'errors.accountDeactivated': 'आपका खाता निष्क्रिय कर दिया गया है। सहायता के लिए कृपया अपने व्यवस्थापक से संपर्क करें।'
   },
   kn: {
     // --- Master Multilingual Extension (kn) ---
@@ -1492,8 +1499,24 @@ const translations = {
     'liveClass.cameraNotice': 'ಕ್ಯಾಮರಾ ಅನುಮತಿ ನೀಡಲಾಗಿಲ್ಲ. ಸ್ಥಳೀಯ ಎಚ್‌ಡಿ ಉಪನ್ಯಾಸ ವೀಡಿಯೊ ಬಳಸಲಾಗುತ್ತಿದೆ.',
     'liveClass.minOptionsAlert': 'ದಯವಿಟ್ಟು ಪೋಲ್‌ಗಾಗಿ ಕನಿಷ್ಠ 2 ಆಯ್ಕೆಗಳನ್ನು ನೀಡಿ.',
     'liveClass.chatInputPlaceholder': 'ಪ್ರಕಟಣೆ ಅಥವಾ ಉತ್ತರ ಕಳುಹಿಸಿ...',
-    'liveClass.emptyChat': 'ವಿದ್ಯಾರ್ಥಿಗಳ ಸಂದೇಶಗಳು ಇಲ್ಲಿ ನೈಜ ಸಮಯದಲ್ಲಿ ಕಾಣಿಸಿಕೊಳ್ಳುತ್ತವೆ.'
+    'liveClass.emptyChat': 'ವಿದ್ಯಾರ್ಥಿಗಳ ಸಂದೇಶಗಳು ಇಲ್ಲಿ ನೈಜ ಸಮಯದಲ್ಲಿ ಕಾಣಿಸಿಕೊಳ್ಳುತ್ತವೆ.',
+    'errors.activeUsersOnline': 'ಅಳಿಸಲು ಸಾಧ್ಯವಾಗಲಿಲ್ಲ, ಸಕ್ರಿಯ ಬಳಕೆದಾರರು ಆನ್‌ಲೈನ್‌ನಲ್ಲಿ ಇದ್ದಾರೆ!',
+    'errors.clientActiveUsersOnline': 'ಕ್ಲೈಂಟ್ ಅನ್ನು ಅಳಿಸಲು ಸಾಧ್ಯವಾಗಲಿಲ್ಲ: ಸಕ್ರಿಯ ಬಳಕೆದಾರರು ಪ್ರಸ್ತುತ ಆನ್‌ಲೈನ್‌ನಲ್ಲಿ ಇದ್ದಾರೆ.',
+    'errors.accountDeactivated': 'ನಿಮ್ಮ ಖಾತೆಯನ್ನು ನಿಷ್ಕ್ರಿಯಗೊಳಿಸಲಾಗಿದೆ. ಸಹಾಯಕ್ಕಾಗಿ ದಯವಿಟ್ಟು ನಿಮ್ಮ ನಿರ್ವಾಹಕರನ್ನು ಸಂಪರ್ಕಿಸಿ.'
   }
+};
+
+export const getActiveLanguage = () =>
+  (typeof localStorage !== 'undefined' ? localStorage.getItem('language') : null) || 'en';
+
+export const translate = (key, defaultText = '', lang = getActiveLanguage()) => {
+  if (translations[lang]?.[key]) {
+    return translations[lang][key];
+  }
+  if (translations.en?.[key]) {
+    return translations.en[key];
+  }
+  return defaultText || key;
 };
 
 export const LanguageProvider = ({ children }) => {
@@ -1507,16 +1530,7 @@ export const LanguageProvider = ({ children }) => {
   }, []);
 
   const t = useCallback(
-    (key, defaultText = '') => {
-      if (translations[language]?.[key]) {
-        return translations[language][key];
-      }
-      // Fallback to English
-      if (translations['en'][key]) {
-        return translations['en'][key];
-      }
-      return defaultText || key;
-    },
+    (key, defaultText = '') => translate(key, defaultText, language),
     [language]
   );
 

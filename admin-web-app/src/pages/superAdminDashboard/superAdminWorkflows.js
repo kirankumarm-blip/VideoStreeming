@@ -613,7 +613,7 @@ export const fetchGendersWorkflow = async ({ api, setGenders }) => {
   }
 };
 
-export const deletePersonEntityWorkflow = ({ confirmMessage, deleteFn, onSuccessRefresh, successMessage, defaultFailMsg, showConfirmDelete, showSuccess, showError }) => {
+export const deletePersonEntityWorkflow = ({ confirmMessage, deleteFn, onSuccessRefresh, successMessage, defaultFailMsg, showConfirmDelete, showSuccess, showError, t }) => {
   showConfirmDelete(confirmMessage, async () => {
     try {
       await deleteFn();
@@ -621,7 +621,7 @@ export const deletePersonEntityWorkflow = ({ confirmMessage, deleteFn, onSuccess
       showSuccess(successMessage);
     } catch (err) {
       logger.error(defaultFailMsg, err);
-      showError(resolveDeleteErrorMessage(err, defaultFailMsg));
+      showError(resolveDeleteErrorMessage(err, defaultFailMsg, t));
     }
   });
 };

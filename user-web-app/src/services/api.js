@@ -1,4 +1,6 @@
 import { isAdminRole } from '@xlurn/shared/roles';
+import { ERROR_CATALOG, extractServerErrorCode } from '@xlurn/shared/errorCodes';
+import { translate } from '../context/LanguageContext';
 import { getAssetBaseUrl } from '../utils/assetUrl';
 import { validateApiOrigin } from '../utils/apiUrl';
 import { getConfiguredWebhookBaseUrl } from '../utils/envConfig';
@@ -539,16 +541,19 @@ const isUnauthorizedPayload = (status, responseData) => {
 };
 
 const buildUserHttpError = (status, responseData) => {
-  let errMsg =
+  const serverCode = extractServerErrorCode(responseData, status);
+  const catalogKey = serverCode ? ERROR_CATALOG[serverCode] : null;
+  const fallbackMsg =
     (typeof responseData === 'object' && (responseData?.message || responseData?.error)) ||
     (typeof responseData === 'string' && responseData) ||
     `Request failed with status ${status}`;
-  if (status === 430) {
-    errMsg = 'Your account has been deactivated. Please contact your administrator for assistance.';
-  }
+  const errMsg = (catalogKey ? translate(catalogKey) : '') || fallbackMsg;
+
   const error = new Error(errMsg);
   error.status = status;
   error.statusCode = status;
+  error.code = serverCode;
+  error.data = typeof responseData === 'object' ? responseData : null;
   return error;
 };
 

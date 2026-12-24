@@ -149,7 +149,7 @@ const DIRECT_TAB_RENDERERS = {
   activity: (p) => <UserLogsSection searchQuery={p.searchQuery} setSearchQuery={p.setSearchQuery} filteredActivities={p.filteredActivities} />,
   admins_perf: (p) => <AdminPerformanceSection admins={p.admins} videos={p.videos} />,
   admins_logs: (p) => <AdminActivityLogsSection {...p} />,
-  admins_perms: (p) => <AdminPermissionsSection showSuccess={p.showSuccess} />,
+  admins_perms: (p) => <AdminPermissionsSection api={p.api} showSuccess={p.showSuccess} showError={p.showError} />,
   users_logs: (p) => <UserLogsSection searchQuery={p.searchQuery} setSearchQuery={p.setSearchQuery} filteredActivities={p.filteredActivities} useExtendedFields />,
   content_approval: (p) => <VideoApprovalSection {...p} />,
   content_reported: (p) => <ReportedContentSection {...p} />,
@@ -587,7 +587,7 @@ const SuperAdminDashboard = ({ isSidebarOpen, toggleSidebar, theme }) => {
       onSuccessRefresh: fetchAuthorAdmins,
       successMessage: 'Author admin deleted successfully!',
       defaultFailMsg: 'Failed to delete author admin',
-      showConfirmDelete, showSuccess, showError
+      showConfirmDelete, showSuccess, showError, t
     });
 
   const handleAuthorAdminSubmit = async (e) => {
@@ -641,7 +641,7 @@ const SuperAdminDashboard = ({ isSidebarOpen, toggleSidebar, theme }) => {
       onSuccessRefresh: fetchAdmins,
       successMessage: 'Admin deleted successfully!',
       defaultFailMsg: 'Failed to delete admin',
-      showConfirmDelete, showSuccess, showError
+      showConfirmDelete, showSuccess, showError, t
     });
 
   const handleCategorySubmit = async (e) => {
@@ -687,7 +687,7 @@ const SuperAdminDashboard = ({ isSidebarOpen, toggleSidebar, theme }) => {
       onSuccessRefresh: fetchClients,
       successMessage: 'Client deleted successfully!',
       defaultFailMsg: 'Failed to delete client',
-      showConfirmDelete, showSuccess, showError
+      showConfirmDelete, showSuccess, showError, t
     });
 
   const handleAssignSubmit = async (e) => {
